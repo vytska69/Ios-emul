@@ -95,6 +95,17 @@ Telefone (iPhone 16e, iOS 27.2, JIT per StikDebug) iPhone 11 mašina pasiekia t�
   garso lieka 3,6 s iš ~5,5 s. Tai rodo, kad iOS žiedas tikrai trumpas (~11 ms): blokas įrašomas
   ir beveik iš karto išvalomas, tad laiku paremto skaitymo langas labai siauras. Paliekama
   išjungta.
+  SIO sekimas (`QEMU_SIO_TRACE=1`, 0141): MCA garsas eina dviem pakaitomis 63 360 B buferiais
+  (330 ms). Numatytu būdu buferis užbaigiamas per ~140 ms, t. y. žiedas suvartojamas ~2,3 karto
+  greičiau nei tikru laiku: neatnaujintas blokas praleidžiamas, į QEMU garso buferį nieko neįrašoma,
+  tad jis tuoj pat prašo daugiau. Tempas pagal laikrodį (`QEMU_MCA_DELAY=1 QEMU_MCA_DELAY_MS=1`)
+  buferį užbaigia per ~330 ms, bet neatnaujintų blokų ~20 %, trūkių 61–75/s. 0142 histograma: ~90 %
+  blokų iOS įrašo dar prieš suvartojimą, ~27 % neatnaujinami ir per 300 ms – iOS jų tiesiog
+  nepagamina laiku. Lėtesnė aparatūra (0143, `QEMU_MCA_RATE`): 70 % – neatnaujintų beveik nėra,
+  16–26/s; 50 % – 11 ir 45/s; 85 % – 25 ir 89/s; tačiau garsas tada groja lėčiau. Prisitaikantis
+  tempas (0144, `QEMU_MCA_ADAPT=1`) nusėda ties ~71 %, bet trūkių lieka 59–75/s (tempo kaita
+  iOS trukdo). Pradžios laiko žyma pradėjus groti (0145, `QEMU_SIO_START_TS=1`): 58–75/s, be
+  pokyčio. Visi lieka išjungti; numatytas būdas nekeičiamas.
 - **Garsas per USB (bandoma).** Vietoj MCA iOS gali groti į QEMU `usb-audio` (USB host režimu,
   `-device usb-audio,bus=usb-bus.1,port=1`). Taip garsą stumia pati iOS, kaip vphone-cli virtio-snd,
   todėl neužpildytų blokų nėra. Reikėjo: xHCI „Set Latency Tolerance“ komandos (0115), pavėluotų
