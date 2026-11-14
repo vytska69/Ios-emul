@@ -1,0 +1,61 @@
+diff --git a/hw/dma/apple_sio.c b/hw/dma/apple_sio.c
+index 68872d2..9a49db3 100644
+--- a/hw/dma/apple_sio.c
++++ b/hw/dma/apple_sio.c
+@@ -309,6 +309,24 @@ static void apple_sio_dma_writeback(AppleSIOState *s, AppleSIODMAEndpoint *ep,
+     apple_rtkit_send_user_msg(rtk, EP_CONTROL, m.raw);
+ }
+ 
++/*
++ * QEMU_SIO_START_TS=1: a buffer's start timestamp is when the device starts
++ * taking it, not when the guest queued it (with two buffers queued, a whole
++ * buffer earlier). The guest's audio driver times its playback from them.
++ */
++static void apple_sio_dma_begin(AppleSIOState *s, SIODMABuffer *buf)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *v = getenv("QEMU_SIO_START_TS");
++        on = v && v[0] == '1';
++    }
++    if (on && buf->completed == 0) {
++        buf->start_timestamp = apple_sio_get_cur_ts(s);
++    }
++}
++
+ static bool apple_sio_dma_map_buf(AppleSIODMAEndpoint *ep, SIODMABuffer *buf)
+ {
+     if (buf->mapped) {
+@@ -367,6 +385,7 @@ uint64_t apple_sio_dma_read(AppleSIODMAEndpoint *ep, void *buffer, uint64_t len)
+         if (buf == NULL || !apple_sio_dma_map_buf(ep, buf)) {
+             break;
+         }
++        apple_sio_dma_begin(s, buf);
+         iovec_len = qemu_iovec_to_buf(&buf->iov, buf->completed,
+                                       buffer + actual_len, len - actual_len);
+         actual_len += iovec_len;
+@@ -440,6 +459,7 @@ uint64_t apple_sio_dma_read_fresh_wait(AppleSIODMAEndpoint *ep, void *buffer,
+         if (buf == NULL || !apple_sio_dma_map_buf(ep, buf)) {
+             break;
+         }
++        apple_sio_dma_begin(s, buf);
+         uint64_t addr = apple_sio_dma_buf_addr(buf, buf->completed);
+         uint64_t piece = MIN(len - taken, buf->iov.size - buf->completed);
+         piece = MIN(piece, SIO_FRESH_BLOCK - (addr % SIO_FRESH_BLOCK));
+@@ -514,6 +534,7 @@ uint64_t apple_sio_dma_consume(AppleSIODMAEndpoint *ep, uint64_t len,
+         if (buf == NULL || !apple_sio_dma_map_buf(ep, buf)) {
+             break;
+         }
++        apple_sio_dma_begin(s, buf);
+         uint64_t off = buf->completed, addr = 0, room = 0;
+         for (int i = 0; i < buf->sgl.nsg; ++i) {
+             if (off < buf->sgl.sg[i].len) {
+@@ -590,6 +611,7 @@ uint64_t apple_sio_dma_write(AppleSIODMAEndpoint *ep, void *buffer,
+         if (buf == NULL || !apple_sio_dma_map_buf(ep, buf)) {
+             break;
+         }
++        apple_sio_dma_begin(s, buf);
+         iovec_len = qemu_iovec_from_buf(&buf->iov, buf->completed,
+                                         buffer + actual_len, len - actual_len);
+         actual_len += iovec_len;
