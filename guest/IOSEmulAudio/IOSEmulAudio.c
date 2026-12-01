@@ -245,8 +245,38 @@ static OSStatus spyDevicesChanged(AudioObjectID o, UInt32 n, const AudioObjectPr
     return 0;
 }
 
+// Our own device as the HAL sees it: log its streams whenever they change, often at first.
+static void *spyOwn(void *arg) {
+    (void)arg;
+    char last[400] = "";
+    for (int i = 0; i < 3000; ++i) {
+        usleep(i < 1200 ? 100000 : 1000000);
+        CFStringRef uid = CFSTR(kDeviceUID);
+        AudioObjectID dev = 0;
+        UInt32 size = sizeof dev;
+        AudioObjectPropertyAddress a = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal,
+                                        kAudioObjectPropertyElementMaster};
+        if (gGetData(kAudioObjectSystemObject, &a, sizeof uid, &uid, &size, &dev) != 0 || !dev) continue;
+        AudioObjectID in[16], out[16];
+        UInt32 ni = spyIDs(dev, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, in, 16);
+        UInt32 no = spyIDs(dev, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, out, 16);
+        char line[400];
+        int len = snprintf(line, sizeof line, "device %u: out", dev);
+        for (UInt32 k = 0; k < no && len < 300; ++k) len += snprintf(line + len, sizeof line - (size_t)len, " %u", out[k]);
+        len += snprintf(line + len, sizeof line - (size_t)len, ", in");
+        for (UInt32 k = 0; k < ni && len < 300; ++k) len += snprintf(line + len, sizeof line - (size_t)len, " %u", in[k]);
+        if (strcmp(line, last)) {
+            strcpy(last, line);
+            LOG("spy own %{public}s", line);
+        }
+    }
+    return NULL;
+}
+
 static void *spyStart(void *arg) {
     (void)arg;
+    pthread_t t;
+    if (pthread_create(&t, NULL, spyOwn, NULL) == 0) pthread_detach(t);
     // The HAL is still loading plug-ins while Initialize runs; start once it is up.
     sleep(20);
     static const AudioObjectPropertyAddress devices = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
@@ -624,6 +654,15 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     UInt32 s = a->mSelector;
     bool volume = false;
     Float64 rate = 0;
+    {
+        static atomic_uint sets;
+        if (atomic_fetch_add(&sets, 1) < 120) {
+            char n[5] = {(char)(s >> 24), (char)(s >> 16), (char)(s >> 8), (char)s, 0};
+            char sc[5] = {(char)(a->mScope >> 24), (char)(a->mScope >> 16), (char)(a->mScope >> 8), (char)a->mScope, 0};
+            LOG("set %u '%{public}s' '%{public}s' %u bytes [%u]", o, n, sc, inDataSize,
+                inDataSize >= 4 ? *(const UInt32 *)inData : 0);
+        }
+    }
     pthread_mutex_lock(&gLock);
     OSStatus rc = 0;
     if ((o == kVolume && s == kAudioLevelControlPropertyScalarValue) || (o == kDevice && s == kDeviceVolumeScalar)) {
