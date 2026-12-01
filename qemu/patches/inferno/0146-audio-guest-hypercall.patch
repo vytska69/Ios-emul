@@ -1,0 +1,184 @@
+diff --git a/audio/noaudio.c b/audio/noaudio.c
+index af597bd..f33a77e 100644
+--- a/audio/noaudio.c
++++ b/audio/noaudio.c
+@@ -54,9 +54,28 @@ static pthread_mutex_t ios_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct audio_pcm_info ios_info;
+ static bool ios_have_info, ios_reader;
+ 
++/*
++ * Sound the guest hands over itself (hypercall IOS_HCALL_AUDIO_WRITE from the
++ * IOSEmulAudio HAL plug-in): 44.1 kHz stereo S16, no hardware pacing. While it
++ * comes, the codec path's output is left out so the two never mix.
++ */
++static int64_t ios_guest_until;
++static uint64_t ios_guest_frames, ios_guest_dropped;
++static FILE *ios_guest_dump;
++static bool ios_guest_dump_checked;
++
++static bool ios_guest_active(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_REALTIME) < ios_guest_until;
++}
++
+ static void ios_audio_put(const struct audio_pcm_info *info, const void *buf, size_t len)
+ {
+     pthread_mutex_lock(&ios_lock);
++    if (ios_guest_active()) {
++        pthread_mutex_unlock(&ios_lock);
++        return;
++    }
+     ios_info = *info;
+     ios_have_info = true;
+     if (ios_reader) {
+@@ -72,6 +91,78 @@ static void ios_audio_put(const struct audio_pcm_info *info, const void *buf, si
+     pthread_mutex_unlock(&ios_lock);
+ }
+ 
++void qemu_ios_audio_guest_put(const void *buf, size_t len);
++void qemu_ios_audio_guest_put(const void *buf, size_t len)
++{
++    static int64_t stats_at;
++    static uint64_t stats_frames;
++    static int stats = -1;
++
++    len &= ~(size_t)3;
++    pthread_mutex_lock(&ios_lock);
++    if (!ios_guest_dump_checked) {
++        const char *path = getenv("QEMU_GUEST_AUDIO_DUMP");
++        ios_guest_dump_checked = true;
++        ios_guest_dump = path && *path ? fopen(path, "wb") : NULL;
++    }
++    if (stats < 0) {
++        const char *e = getenv("QEMU_GUEST_AUDIO_STATS");
++        stats = e && *e == '1';
++    }
++    ios_guest_until = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 300 * SCALE_MS;
++    if (!ios_have_info || ios_info.freq != 44100 || ios_info.nchannels != 2 ||
++        ios_info.bits != 16 || ios_info.is_float) {
++        memset(&ios_info, 0, sizeof(ios_info));
++        ios_info.freq = 44100;
++        ios_info.nchannels = 2;
++        ios_info.bits = 16;
++        ios_info.is_signed = true;
++        ios_info.bytes_per_frame = 4;
++        ios_info.bytes_per_second = 44100 * 4;
++        ios_have_info = true;
++    }
++    if (ios_guest_dump) {
++        fwrite(buf, 1, len, ios_guest_dump);
++    }
++    ios_guest_frames += len / 4;
++    if (ios_reader) {
++        const uint8_t *src = buf;
++        size_t room = IOS_AUDIO_RING - ios_used;
++        size_t n = MIN(len, room);
++        ios_guest_dropped += (len - n) / 4;
++        for (size_t i = 0; i < n; i++) {
++            ios_ring[(ios_head + ios_used + i) % IOS_AUDIO_RING] = src[i];
++        }
++        ios_used += n;
++    }
++    if (stats) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        if (!stats_at) {
++            stats_at = now;
++        } else if (now - stats_at >= NANOSECONDS_PER_SECOND) {
++            fprintf(stderr, "guest-audio: %.0f frames/s total %" PRIu64
++                    " dropped %" PRIu64 " queued %zu\n",
++                    (double)(ios_guest_frames - stats_frames) * 1e9 / (now - stats_at),
++                    ios_guest_frames, ios_guest_dropped, ios_used / 4);
++            stats_at = now;
++            stats_frames = ios_guest_frames;
++        }
++    }
++    pthread_mutex_unlock(&ios_lock);
++}
++
++/* Frames of guest sound queued for the app, and whether the app reads. */
++size_t qemu_ios_audio_queued(bool *reader);
++size_t qemu_ios_audio_queued(bool *reader)
++{
++    size_t n;
++    pthread_mutex_lock(&ios_lock);
++    n = ios_used / 4;
++    *reader = ios_reader;
++    pthread_mutex_unlock(&ios_lock);
++    return n;
++}
++
+ /* The guest's output format: returns 0 and fills in the format once a voice played. */
+ int qemu_ios_audio_format(int *freq, int *channels, int *bits, int *is_float);
+ int qemu_ios_audio_format(int *freq, int *channels, int *bits, int *is_float)
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index d09bed7..f8d1b0d 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -1918,6 +1918,8 @@ enum {
+     IOS_HCALL_CA_SAMPLE_TEXTURE = 15,
+     IOS_HCALL_CA_CIRCLE_SAMPLER = 16,
+     IOS_HCALL_CA_SQUIRCLE_SAMPLER = 17,
++    IOS_HCALL_AUDIO_WRITE = 18,
++    IOS_HCALL_AUDIO_STATUS = 19,
+ };
+ 
+ /* Host addresses for each page of [addr, addr + len), or false if one is not RAM. */
+@@ -3431,6 +3433,41 @@ static void ios_hcall_ca_circle01(CPUARMState *env, uintptr_t ra)
+     }
+ }
+ 
++/*
++ * Sound from the guest's IOSEmulAudio HAL plug-in (audio/noaudio.c): x0 points
++ * to x1 bytes of 44.1 kHz stereo S16 in the caller's memory. Every page is
++ * probed first, so a fault (the guest handles it, then the call runs again)
++ * comes before anything is taken. Returns the bytes taken, or -1.
++ */
++void qemu_ios_audio_guest_put(const void *buf, size_t len);
++size_t qemu_ios_audio_queued(bool *reader);
++
++static void ios_hcall_audio_write(CPUARMState *env, uintptr_t ra)
++{
++    uint64_t *x = env->xregs;
++    uint64_t addr = x[0], len = x[1] & ~(uint64_t)3;
++    int mmu_idx = arm_env_mmu_index(env);
++    uint8_t buf[16384];
++    uint64_t done = 0;
++
++    if (len > sizeof(buf)) {
++        len = sizeof(buf);
++    }
++    if (!len || !ios_hcall_pages(env, addr, len, MMU_DATA_LOAD, mmu_idx, ra)) {
++        x[0] = len ? (uint64_t)-1 : 0;
++        return;
++    }
++    while (done < len) {
++        uint64_t n = MIN(len - done,
++                         TARGET_PAGE_SIZE - ((addr + done) & ~TARGET_PAGE_MASK));
++        memcpy(buf + done, ios_hcall_host(env, addr + done, n, MMU_DATA_LOAD,
++                                          mmu_idx, ra), n);
++        done += n;
++    }
++    qemu_ios_audio_guest_put(buf, len);
++    x[0] = len;
++}
++
+ void HELPER(ios_hcall)(CPUARMState *env)
+ {
+     uintptr_t ra = GETPC();
+@@ -3491,6 +3528,16 @@ void HELPER(ios_hcall)(CPUARMState *env)
+     case IOS_HCALL_CA_SQUIRCLE_SAMPLER:
+         ios_hcall_ca_circle01(env, ra);
+         break;
++    case IOS_HCALL_AUDIO_WRITE:
++        ios_hcall_audio_write(env, ra);
++        break;
++    case IOS_HCALL_AUDIO_STATUS: {
++        bool reader;
++        x[0] = qemu_ios_audio_queued(&reader);
++        x[1] = 1;           /* audio protocol version */
++        x[2] = reader;
++        break;
++    }
+     case IOS_HCALL_MEMSET:
+         if (x[2]) {
+             ios_hcall_memset(env, x[0], (int)(x[1] & 0xff), x[2], ra);

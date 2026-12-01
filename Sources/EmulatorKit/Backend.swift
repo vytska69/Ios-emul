@@ -88,6 +88,9 @@ public struct PrepareContext {
     /// Run iOS's USB port as a host with a USB keyboard attached, which the host's keys go to
     /// (a normal boot only; the port then no longer acts as a device).
     public let usbKeyboard: Bool
+    /// Install the guest's own audio device (GuestAudio, with `hypercalls`): iOS's sound goes to the
+    /// emulator directly instead of through the emulated codec's DMA.
+    public let guestAudio: Bool
     public let progress: (String, Double) -> Void
 
     public init(ipsw: IPSW, identity: BuildManifest.Identity, device: DeviceInfo, workDirectory: URL,
@@ -95,7 +98,7 @@ public struct PrepareContext {
                 verboseBoot: Bool = true, translationCacheMB: Int = QEMURunner.defaultTranslationCacheMB,
                 extraBootArgs: String = "", firstBootErase: Bool = true, guestTweaks: GuestTweaks = GuestTweaks(),
                 removableApps: Bool = true, hypercalls: Bool = true, usbKeyboard: Bool = true,
-                progress: @escaping (String, Double) -> Void = { _, _ in }) {
+                guestAudio: Bool = true, progress: @escaping (String, Double) -> Void = { _, _ in }) {
         self.ipsw = ipsw; self.identity = identity; self.device = device; self.workDirectory = workDirectory
         self.externalAssets = externalAssets; self.bootMode = bootMode; self.memoryMB = memoryMB
         self.cpuCount = cpuCount; self.verboseBoot = verboseBoot; self.translationCacheMB = translationCacheMB
@@ -104,6 +107,7 @@ public struct PrepareContext {
         self.removableApps = removableApps
         self.hypercalls = hypercalls
         self.usbKeyboard = usbKeyboard
+        self.guestAudio = guestAudio
         self.progress = progress
     }
 }

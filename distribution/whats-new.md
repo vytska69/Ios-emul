@@ -8,6 +8,9 @@ heading; a new day starts a new "## YYYY-MM-DD" section at the top. The newest s
 published with each build (scripts/make-sidestore-source.py).
 -->
 
+## 2026-12-01
+- Sound: the emulated iPhone now has a speaker of its own that hands its sound straight to the app, instead of an emulated sound chip that needs every bit of sound on time. This should remove most of the crackles and gaps (on a new install).
+
 ## 2026-11-14
 - Fixed: the clock in the emulated iPhone keeps the right time. It used to run about a minute an hour fast.
 

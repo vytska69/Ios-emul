@@ -134,7 +134,16 @@ public struct InfernoBackend: EmulatorBackend {
         }
         for ns in namespaces { try ensureDisk(dir.appendingPathComponent(ns.file), sizeBytes: ns.size) }
 
-        var props = ["\(machine.name)", "trustcache=\(files[trustcache]!.path)", "kaslr-off=true",
+        // With the guest's audio plug-in installed, the trust cache also lists its CDHash.
+        var trustcachePath = files[trustcache]!.path
+        let guestAudioMarker = dir.appendingPathComponent(GuestAudio.marker)
+        if direct, ctx.hypercalls, ctx.guestAudio,
+           let state = try? String(contentsOf: guestAudioMarker, encoding: .utf8), state.contains("in place"),
+           let original = try? Data(contentsOf: files[trustcache]!), let merged = GuestAudio.trustCache(original) {
+            let out = fwDir.appendingPathComponent("StaticTrustCache.guest-audio")
+            if (try? merged.write(to: out)) != nil { trustcachePath = out.path }
+        }
+        var props = ["\(machine.name)", "trustcache=\(trustcachePath)", "kaslr-off=true",
                      "boot-mode=\(ctx.bootMode.machineBootMode)"]
         if let ticket { props.append("ticket=\(ticket.path)") }
         if let seprom, let sepfw { props += ["sep-rom=\(seprom.path)", "sep-fw=\(sepfw.path)"] }
@@ -594,6 +603,14 @@ public struct InfernoBackend: EmulatorBackend {
                 try? (report.joined(separator: "\n") + "\n").write(
                     to: disk.deletingLastPathComponent().appendingPathComponent("shared-cache-patches.txt"),
                     atomically: true, encoding: .utf8)
+                // The guest's own audio device (GuestAudio); its CDHash goes into the trust cache at
+                // boot when the marker says it is in place.
+                if ctx.hypercalls && ctx.guestAudio {
+                    let lines = GuestAudio.install(container: container)
+                    try? (lines.joined(separator: "\n") + "\n").write(
+                        to: disk.deletingLastPathComponent().appendingPathComponent(GuestAudio.marker),
+                        atomically: true, encoding: .utf8)
+                }
                 // mount-phase-2 mounts the Data volume (found by its role) on /private/var. It goes
                 // in the slot after System, as on a restored iPhone: the first-boot obliteration
                 // deletes it and newfs_apfs recreates and remounts it there (disk0s1s2, as the

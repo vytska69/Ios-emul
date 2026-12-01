@@ -1211,6 +1211,10 @@ extension APFSContainer {
         public let fork: [Extent]
         /// The data after the decmpfs header (the inline types keep the whole file there).
         public let inline: Data
+
+        public init(type: UInt32, size: UInt64, fork: [Extent], inline: Data) {
+            self.type = type; self.size = size; self.fork = fork; self.inline = inline
+        }
     }
 
     /// The compression of a file that has no data extents of its own, or nil if it is not compressed.
@@ -1456,5 +1460,85 @@ struct FSReader {
             if i + 1 < entries.count, Self.idType(entries[i + 1].key) < target { continue }
             try collect(oid: ByteReader(e.value).u64(at: 0), target: target, into: &out, depth: depth + 1)
         }
+    }
+}
+
+// MARK: In-place record changes
+
+extension APFSContainer {
+    /// The object id of the file or directory at `path` (relative to the volume root).
+    public func objectID(volume oid: UInt64, path: String) throws -> UInt64 {
+        let fs = try fsReader(volume: oid)
+        var id = FSTree.rootID
+        for name in path.split(separator: "/") {
+            guard let hit = try fs.records(id: id, type: FSTree.typeDirRecord)
+                .first(where: { fs.directoryEntryName($0.key) == String(name) }) else {
+                throw Error.unsupported("\(path): no \(name)")
+            }
+            id = ByteReader(hit.value).u64(at: 0)
+        }
+        return id
+    }
+
+    /// Changes, in place, the values of the file-system records with this object id and type for
+    /// which `change` returns true. A value keeps its length (nothing in the node moves); each
+    /// changed node is sealed again and written back to the block it is in. Returns how many
+    /// records changed.
+    @discardableResult
+    public func changeRecords(volume oid: UInt64, id: UInt64, type: UInt64,
+                              _ change: (_ key: Data, _ value: inout Data) -> Bool) throws -> Int {
+        let fs = try fsReader(volume: oid)
+        let target = (id, type)
+        func idType(_ key: Data) -> (UInt64, UInt64) {
+            let v = ByteReader(key).u64(at: 0)
+            return (v & 0x0FFF_FFFF_FFFF_FFFF, v >> 60)
+        }
+        var changed = 0
+        var stack: [(oid: UInt64, depth: Int)] = [(fs.root, 0)]
+        while let item = stack.popLast() {
+            let nodeOID = item.oid, depth = item.depth
+            guard depth < 16 else { throw Error.unsupported("file-system tree deeper than 16 levels") }
+            let paddr = try omapLookup(tree: fs.omapTree, oid: nodeOID)
+            var node = try read(block: paddr)
+            let n = ByteReader(node)
+            let flags = n.u16(at: 32)
+            guard flags & 0x4 == 0 else { throw Error.unsupported("fixed-size file-system tree node") }
+            let tocOff = 56 + Int(n.u16(at: 40))
+            let keyStart = tocOff + Int(n.u16(at: 42))
+            let valEnd = Int(blockSize) - (flags & 0x1 != 0 ? FixedNode.infoSize : 0)
+            let count = Int(n.u32(at: 36))
+            let entries: [(key: Data, valueAt: Int, valueLength: Int)] = (0..<count).map { i in
+                let t = tocOff + i * 8
+                let key = node.slice(keyStart + Int(n.u16(at: t)), Int(n.u16(at: t + 2)))
+                return (key, valEnd - Int(n.u16(at: t + 4)), Int(n.u16(at: t + 6)))
+            }
+            if flags & 0x2 != 0 {
+                var dirty = false
+                for e in entries where idType(e.key) == target {
+                    var value = node.slice(e.valueAt, e.valueLength)
+                    let before = value
+                    guard change(e.key, &value), value != before else { continue }
+                    guard value.count == e.valueLength else {
+                        throw Error.unsupported("record value would change length")
+                    }
+                    node.replaceSubrange(node.startIndex + e.valueAt..<node.startIndex + e.valueAt + e.valueLength, with: value)
+                    dirty = true
+                    changed += 1
+                }
+                if dirty {
+                    Self.seal(&node)
+                    try write(node, block: paddr)
+                }
+                continue
+            }
+            // Child i holds keys from its own first key up to the next child's first key.
+            for (i, e) in entries.enumerated() {
+                let first = idType(e.key)
+                guard first <= target else { break }
+                if i + 1 < entries.count, idType(entries[i + 1].key) < target { continue }
+                stack.append((ByteReader(node.slice(e.valueAt, 8)).u64(at: 0), depth + 1))
+            }
+        }
+        return changed
     }
 }
