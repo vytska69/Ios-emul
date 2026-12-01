@@ -1,0 +1,19 @@
+name: Guest audio plug-in
+
+# Builds the guest's HAL audio plug-in (scripts/build-guest-audio.sh) and uploads the binary and
+# its CDHash. The installer uses the committed copy in Sources/EmulatorKit/Resources; commit this
+# artifact's files there whenever guest/IOSEmulAudio changes.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: scripts/build-guest-audio.sh "$PWD/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-audio
+          path: out
