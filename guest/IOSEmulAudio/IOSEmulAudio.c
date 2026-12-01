@@ -8,10 +8,13 @@
 //
 // The object and property layout follows Apple's NullAudio sample and the UniXNU-picasso HAL
 // plug-in (hal/PicassoAudioPlugIn.c, BSD-2-Clause-Patent), whose device UID "Speaker" is what
-// VirtualAudio routes the built-in speaker to.
+// VirtualAudio routes the built-in speaker to. VirtualAudio admits a "Speaker" only with the
+// speaker-protection tap of the real one (iOS 14 VirtualAudio: exactly two input streams, the
+// second with 'taps' set), so the device has two silent input streams as well. It runs at 48 kHz
+// like the real speaker and converts to the 44.1 kHz the app plays.
 //
-// Built by scripts/build-guest-audio.sh; the installer puts it in
-// /System/Library/Audio/Plug-Ins/HAL/IOSEmulAudio.driver and adds its CDHash to the trust cache.
+// Built by scripts/build-guest-audio.sh; the installer puts it in place of CarPlayHalogen.driver's
+// executable (GuestAudio.swift) and adds its CDHash to the trust cache.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
@@ -22,14 +25,18 @@
 #include <string.h>
 #include <math.h>
 
-enum { kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kStream = 3, kVolume = 4, kMute = 5 };
+enum { kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kStream = 3, kVolume = 4, kMute = 5,
+       kInStream = 6, kTapStream = 7, kLastObject = kTapStream };
 // Legacy device-level aliases (CoreAudio/AudioHardware.h) that VirtualAudio's port controls read.
 enum { kDeviceVolumeScalar = 'volm', kDeviceVolumeDecibels = 'vold', kDeviceVolumeRangeDecibels = 'vdb#',
        kDeviceMute = 'mute' };
+// VirtualAudio's speaker tap: 'taps' on the tap stream, 'tapd' (enable) on the device.
+enum { kStreamIsTap = 'taps', kDeviceTapEnable = 'tapd' };
 
 #define kDeviceUID "Speaker"
 #define kModelUID "IOSEmulAudioModel"
-static const Float64 kRate = 44100;          // the app's ring and player expect 44.1 kHz S16 stereo
+static const Float64 kRates[] = {48000, 44100};
+static const Float64 kOutRate = 44100;       // the app's ring and player expect 44.1 kHz S16 stereo
 static const UInt32 kZeroPeriod = 16384;     // frames between zero time stamps
 static const UInt32 kSafetyFrames = 512;
 static const UInt32 kLatencyFrames = 2048;
@@ -62,17 +69,32 @@ static bool gPresent;
 static UInt32 gIoUsers;
 static Float64 gTicksPerFrame;
 static uint64_t gOrigin, gSeed = 1;
+static Float64 gRate = 48000;
 static Float32 gVolume = 1.0f;
 static bool gMuted;
+static UInt32 gTapEnabled = 1;
 static int16_t gPcm[4096 * 2];               // one hypercall's worth (16 KiB)
+static UInt32 gPcmFrames;
+// Linear resampler (gRate -> kOutRate): position past the previous input frame, and that frame.
+static double gPos;
+static float gPrev[2];
+
+static bool isStream(AudioObjectID o) { return o == kStream || o == kInStream || o == kTapStream; }
+static bool validRate(Float64 r) { return r == kRates[0] || r == kRates[1]; }
+static void setRate(Float64 r) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    gRate = r;
+    gTicksPerFrame = 1e9 / r * tb.denom / tb.numer;
+}
 
 static Float32 toDb(Float32 v) { v = v < 0 ? 0 : v > 1 ? 1 : v; return kMinDb * (1 - v) * (1 - v); }
 static Float32 toScalar(Float32 d) { return d <= kMinDb ? 0 : d >= 0 ? 1 : 1 - sqrtf(d / kMinDb); }
 static Float32 gain(void) { return gMuted || gVolume <= 0 ? 0 : powf(10, toDb(gVolume) / 20); }
 
-static AudioStreamBasicDescription streamFormat(void) {
+static AudioStreamBasicDescription streamFormat(Float64 rate) {
     AudioStreamBasicDescription f = {0};
-    f.mSampleRate = kRate;
+    f.mSampleRate = rate;
     f.mFormatID = kAudioFormatLinearPCM;
     f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked;
     f.mBytesPerPacket = f.mBytesPerFrame = 8;
@@ -121,8 +143,16 @@ static OSStatus AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, c
 static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {
     (void)d; (void)c; return o == kDevice ? 0 : kAudioHardwareBadObjectError;
 }
+// A sample rate change, requested from SetPropertyData; the action is the new rate.
 static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {
-    (void)d; (void)o; (void)a; (void)i; return 0;
+    (void)d; (void)i;
+    if (o != kDevice) return kAudioHardwareBadObjectError;
+    if (!validRate((Float64)a)) return kAudioHardwareIllegalOperationError;
+    pthread_mutex_lock(&gLock);
+    setRate((Float64)a);
+    ++gSeed;
+    pthread_mutex_unlock(&gLock);
+    return 0;
 }
 static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {
     (void)d; (void)o; (void)a; (void)i; return 0;
@@ -142,7 +172,7 @@ static bool hasProperty(AudioObjectID o, const AudioObjectPropertyAddress *a) {
     switch (s) {
     case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner:
     case kAudioObjectPropertyOwnedObjects: case kAudioObjectPropertyName:
-        return o >= kPlugIn && o <= kMute;
+        return o >= kPlugIn && o <= kLastObject;
     default: break;
     }
     switch (o) {
@@ -154,6 +184,8 @@ static bool hasProperty(AudioObjectID o, const AudioObjectPropertyAddress *a) {
         switch (s) {
         case kDeviceVolumeScalar: case kDeviceVolumeDecibels: case kDeviceVolumeRangeDecibels: case kDeviceMute:
             return isMasterOutput(a);
+        case kDeviceTapEnable:
+            return true;
         case kAudioObjectPropertyManufacturer: case kAudioDevicePropertyDeviceUID: case kAudioDevicePropertyModelUID:
         case kAudioObjectPropertyModelName: case kAudioDevicePropertyTransportType: case kAudioDevicePropertyRelatedDevices:
         case kAudioDevicePropertyClockDomain: case kAudioDevicePropertyDeviceIsAlive: case kAudioDevicePropertyDeviceIsRunning:
@@ -167,13 +199,15 @@ static bool hasProperty(AudioObjectID o, const AudioObjectPropertyAddress *a) {
             return true;
         default: return false;
         }
-    case kStream:
+    case kStream: case kInStream: case kTapStream:
         switch (s) {
         case kAudioStreamPropertyIsActive: case kAudioStreamPropertyDirection: case kAudioStreamPropertyTerminalType:
         case kAudioStreamPropertyStartingChannel: case kAudioStreamPropertyLatency: case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat: case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats:
             return true;
+        case kStreamIsTap:
+            return o != kStream;
         default: return false;
         }
     case kVolume:
@@ -201,16 +235,17 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
     *out = (o == kDevice && (s == kDeviceVolumeScalar || s == kDeviceVolumeDecibels || s == kDeviceMute)) ||
            (o == kVolume && (s == kAudioLevelControlPropertyScalarValue || s == kAudioLevelControlPropertyDecibelValue)) ||
            (o == kMute && s == kAudioBooleanControlPropertyValue) ||
-           (o == kStream && (s == kAudioStreamPropertyVirtualFormat || s == kAudioStreamPropertyPhysicalFormat)) ||
-           (o == kDevice && s == kAudioDevicePropertyNominalSampleRate);
+           (isStream(o) && (s == kAudioStreamPropertyVirtualFormat || s == kAudioStreamPropertyPhysicalFormat)) ||
+           (o == kDevice && (s == kAudioDevicePropertyNominalSampleRate || s == kDeviceTapEnable));
     return 0;
 }
 
 static UInt32 ownedObjects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObjectID *list) {
     UInt32 n = 0;
     if (o == kPlugIn) list[n++] = kDevice;
-    else if (o == kDevice && scope != kAudioObjectPropertyScopeInput) {
-        list[n++] = kStream; list[n++] = kVolume; list[n++] = kMute;
+    else if (o == kDevice) {
+        if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kStream; list[n++] = kVolume; list[n++] = kMute; }
+        if (scope != kAudioObjectPropertyScopeOutput) { list[n++] = kInStream; list[n++] = kTapStream; }
     }
     return n;
 }
@@ -220,11 +255,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     const UInt32 s = a->mSelector;
     if (s == kAudioObjectPropertyOwnedObjects || (o == kDevice && (s == kAudioDevicePropertyStreams ||
                                                                    s == kAudioObjectPropertyControlList))) {
-        AudioObjectID list[4];
+        AudioObjectID list[8];
         UInt32 n = ownedObjects(o, a->mScope, list), out = 0;
         for (UInt32 i = 0; i < n; ++i) {
-            if (s == kAudioDevicePropertyStreams && list[i] != kStream) continue;
-            if (s == kAudioObjectPropertyControlList && list[i] == kStream) continue;
+            if (s == kAudioDevicePropertyStreams && !isStream(list[i])) continue;
+            if (s == kAudioObjectPropertyControlList && isStream(list[i])) continue;
             if ((out + 1) * sizeof(AudioObjectID) > inDataSize) break;
             ((AudioObjectID *)outData)[out++] = list[i];
         }
@@ -269,6 +304,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kDeviceVolumeDecibels: REPLY(Float32, toDb(gVolume));
         case kDeviceVolumeRangeDecibels: REPLY(AudioValueRange, ((AudioValueRange){kMinDb, 0}));
         case kDeviceMute: REPLY(UInt32, gMuted);
+        case kDeviceTapEnable: REPLY(UInt32, gTapEnabled);
         case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeBuiltIn);
         case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, kDevice);
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
@@ -279,21 +315,26 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             REPLY(UInt32, a->mScope != kAudioObjectPropertyScopeInput);
         case kAudioDevicePropertyLatency: REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? 0 : kLatencyFrames);
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? 0 : kSafetyFrames);
-        case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
-        case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
+        case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, gRate);
+        case kAudioDevicePropertyAvailableNominalSampleRates: {
+            UInt32 n = 0;
+            for (UInt32 i = 0; i < 2 && (n + 1) * sizeof(AudioValueRange) <= inDataSize; ++i)
+                ((AudioValueRange *)outData)[n++] = (AudioValueRange){kRates[i], kRates[i]};
+            *outDataSize = n * (UInt32)sizeof(AudioValueRange);
+            return 0;
+        }
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
         case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, kZeroPeriod);
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
         case kAudioDevicePropertyPreferredChannelsForStereo: {
             if (inDataSize < 2 * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            bool input = a->mScope == kAudioObjectPropertyScopeInput;
-            ((UInt32 *)outData)[0] = input ? 0 : 1;
-            ((UInt32 *)outData)[1] = input ? 0 : 2;
+            ((UInt32 *)outData)[0] = 1;
+            ((UInt32 *)outData)[1] = 2;
             *outDataSize = 2 * sizeof(UInt32);
             return 0;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
-            UInt32 channels = a->mScope == kAudioObjectPropertyScopeInput ? 0 : 2;
+            UInt32 channels = 2;
             UInt32 bytes = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) +
                                     channels * sizeof(AudioChannelDescription));
             if (inDataSize < bytes) return kAudioHardwareBadPropertySizeError;
@@ -310,22 +351,33 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         }
         default: return kAudioHardwareUnknownPropertyError;
         }
-    case kStream:
+    case kStream: case kInStream: case kTapStream:
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioStreamClassID);
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
-        case kAudioObjectPropertyName: REPLY_STR("Speaker");
+        case kAudioObjectPropertyName:
+            if (o == kTapStream) REPLY_STR("Speaker Tap Stream Input");
+            if (o == kInStream) REPLY_STR("Speaker Input");
+            REPLY_STR("Speaker");
         case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
-        case kAudioStreamPropertyDirection: REPLY(UInt32, 0);
-        case kAudioStreamPropertyTerminalType: REPLY(UInt32, kAudioStreamTerminalTypeSpeaker);
-        case kAudioStreamPropertyStartingChannel: REPLY(UInt32, 1);
+        case kAudioStreamPropertyDirection: REPLY(UInt32, o == kStream ? 0 : 1);
+        case kAudioStreamPropertyTerminalType:
+            REPLY(UInt32, o == kStream ? kAudioStreamTerminalTypeSpeaker : kAudioStreamTerminalTypeUnknown);
+        case kAudioStreamPropertyStartingChannel: REPLY(UInt32, o == kTapStream ? 3 : 1);
         case kAudioStreamPropertyLatency: REPLY(UInt32, 0);
+        case kStreamIsTap: REPLY(UInt32, o == kTapStream);
         case kAudioStreamPropertyVirtualFormat:
-        case kAudioStreamPropertyPhysicalFormat: REPLY(AudioStreamBasicDescription, streamFormat());
+        case kAudioStreamPropertyPhysicalFormat: REPLY(AudioStreamBasicDescription, streamFormat(gRate));
         case kAudioStreamPropertyAvailableVirtualFormats:
-        case kAudioStreamPropertyAvailablePhysicalFormats:
-            REPLY(AudioStreamRangedDescription, ((AudioStreamRangedDescription){streamFormat(), {kRate, kRate}}));
+        case kAudioStreamPropertyAvailablePhysicalFormats: {
+            UInt32 n = 0;
+            for (UInt32 i = 0; i < 2 && (n + 1) * sizeof(AudioStreamRangedDescription) <= inDataSize; ++i)
+                ((AudioStreamRangedDescription *)outData)[n++] =
+                    (AudioStreamRangedDescription){streamFormat(kRates[i]), {kRates[i], kRates[i]}};
+            *outDataSize = n * (UInt32)sizeof(AudioStreamRangedDescription);
+            return 0;
+        }
         default: return kAudioHardwareUnknownPropertyError;
         }
     case kVolume:
@@ -368,7 +420,7 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID 
     (void)d; (void)pid;
     if (!a || !out) return kAudioHardwareIllegalOperationError;
     if (!hasProperty(o, a)) return kAudioHardwareUnknownPropertyError;
-    uint8_t scratch[256];
+    uint8_t scratch[512];
     UInt32 size = 0;
     pthread_mutex_lock(&gLock);
     OSStatus rc = propertyData(o, a, qs, q, sizeof scratch, &size, scratch);
@@ -411,6 +463,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     if (!a || !inData) return kAudioHardwareIllegalOperationError;
     UInt32 s = a->mSelector;
     bool volume = false;
+    Float64 rate = 0;
     pthread_mutex_lock(&gLock);
     OSStatus rc = 0;
     if ((o == kVolume && s == kAudioLevelControlPropertyScalarValue) || (o == kDevice && s == kDeviceVolumeScalar)) {
@@ -422,14 +475,26 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     } else if ((o == kMute && s == kAudioBooleanControlPropertyValue) || (o == kDevice && s == kDeviceMute)) {
         if (inDataSize < sizeof(UInt32)) rc = kAudioHardwareBadPropertySizeError;
         else { gMuted = *(const UInt32 *)inData != 0; volume = true; }
-    } else if ((o == kStream && (s == kAudioStreamPropertyVirtualFormat || s == kAudioStreamPropertyPhysicalFormat)) ||
-               (o == kDevice && s == kAudioDevicePropertyNominalSampleRate)) {
-        rc = 0;   // the one format there is; accepted as is
+    } else if (o == kDevice && s == kDeviceTapEnable) {
+        if (inDataSize < sizeof(UInt32)) rc = kAudioHardwareBadPropertySizeError;
+        else gTapEnabled = *(const UInt32 *)inData;
+    } else if (o == kDevice && s == kAudioDevicePropertyNominalSampleRate) {
+        if (inDataSize < sizeof(Float64)) rc = kAudioHardwareBadPropertySizeError;
+        else if (!validRate(*(const Float64 *)inData)) rc = kAudioHardwareIllegalOperationError;
+        else rate = *(const Float64 *)inData;
+    } else if (isStream(o) && (s == kAudioStreamPropertyVirtualFormat || s == kAudioStreamPropertyPhysicalFormat)) {
+        // Only the rate can change (the formats differ in nothing else); it is the device's.
+        if (inDataSize < sizeof(AudioStreamBasicDescription)) rc = kAudioHardwareBadPropertySizeError;
+        else if (!validRate(((const AudioStreamBasicDescription *)inData)->mSampleRate)) rc = kAudioDeviceUnsupportedFormatError;
+        else rate = ((const AudioStreamBasicDescription *)inData)->mSampleRate;
     } else {
         rc = kAudioHardwareUnknownPropertyError;
     }
+    bool change = rate && rate != gRate;
     pthread_mutex_unlock(&gLock);
     if (volume) notifyVolume();
+    // The host calls PerformDeviceConfigurationChange when IO allows, then rereads the formats.
+    if (change && gHost) gHost->RequestDeviceConfigurationChange(gHost, kDevice, (UInt64)rate, NULL);
     return rc;
 }
 
@@ -441,6 +506,9 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     if (!gIoUsers++) {
         gOrigin = mach_absolute_time();
         ++gSeed;
+        gPos = 0;
+        gPrev[0] = gPrev[1] = 0;
+        gPcmFrames = 0;
     }
     pthread_mutex_unlock(&gLock);
     return 0;
@@ -473,7 +541,7 @@ static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o,
                                   Boolean *will, Boolean *inPlace) {
     (void)d; (void)client;
     if (o != kDevice || !will || !inPlace) return kAudioHardwareIllegalOperationError;
-    *will = op == kAudioServerPlugInIOOperationWriteMix;
+    *will = op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput;
     *inPlace = true;
     return 0;
 }
@@ -488,19 +556,40 @@ static inline int16_t toS16(float v) {
     return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : lrintf(v));
 }
 
+static void flushPcm(void) {
+    if (gPcmFrames) hcall(HCALL_AUDIO_WRITE, (uint64_t)(uintptr_t)gPcm, (uint64_t)gPcmFrames * 4, NULL);
+    gPcmFrames = 0;
+}
+
+// The mix at gRate, converted to kOutRate by linear interpolation and handed over in hypercalls of
+// up to 4096 frames. Input frame k sits at position k + 1 past the previous call's last frame.
+static void writeMix(const float *in, UInt32 frames) {
+    const double step = gRate / kOutRate;
+    const float g = gain();
+    double pos = gPos;
+    while (pos < frames) {
+        UInt32 i = (UInt32)pos;
+        float f = (float)(pos - i);
+        const float *a = i ? in + (i - 1) * 2 : gPrev, *b = in + i * 2;
+        gPcm[gPcmFrames * 2] = toS16((a[0] + (b[0] - a[0]) * f) * g);
+        gPcm[gPcmFrames * 2 + 1] = toS16((a[1] + (b[1] - a[1]) * f) * g);
+        if (++gPcmFrames == 4096) flushPcm();
+        pos += step;
+    }
+    gPos = pos - frames;
+    if (frames) { gPrev[0] = in[(frames - 1) * 2]; gPrev[1] = in[(frames - 1) * 2 + 1]; }
+}
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client,
                               UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)client; (void)info; (void)secondary;
-    if (o != kDevice || stream != kStream || op != kAudioServerPlugInIOOperationWriteMix || !main) return 0;
-    const float *in = main;
-    float g = gain();
-    // The IO thread is the only writer of gPcm; one hypercall per 4096 frames.
-    while (frames) {
-        UInt32 n = frames > 4096 ? 4096 : frames;
-        for (UInt32 i = 0; i < n * 2; ++i) gPcm[i] = toS16(in[i] * g);
-        hcall(HCALL_AUDIO_WRITE, (uint64_t)(uintptr_t)gPcm, (uint64_t)n * 4, NULL);
-        in += n * 2;
-        frames -= n;
+    if (o != kDevice || !main) return 0;
+    if (op == kAudioServerPlugInIOOperationReadInput && (stream == kInStream || stream == kTapStream)) {
+        memset(main, 0, (size_t)frames * 2 * sizeof(float));   // nothing to sense: silence
+    } else if (op == kAudioServerPlugInIOOperationWriteMix && stream == kStream) {
+        // The IO thread is the only user of gPcm and the resampler.
+        writeMix(main, frames);
+        flushPcm();
     }
     return 0;
 }
@@ -526,9 +615,7 @@ __attribute__((visibility("default"))) void *IOSEMUL_FACTORY(CFAllocatorRef allo
     if (!CFEqual(type, kAudioServerPlugInTypeUUID)) return NULL;
     pthread_mutex_lock(&gLock);
     if (!gTicksPerFrame) {
-        mach_timebase_info_data_t tb;
-        mach_timebase_info(&tb);
-        gTicksPerFrame = 1e9 / kRate * tb.denom / tb.numer;
+        setRate(gRate);
         gOrigin = mach_absolute_time();
         // Outside the emulator the plug-in publishes no device, so it can never take the route.
         gPresent = emulatorPresent();
