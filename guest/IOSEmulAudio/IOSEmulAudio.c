@@ -7,9 +7,8 @@
 // in the guest waits on hardware timing.
 //
 // The object and property layout follows Apple's NullAudio sample and the UniXNU-picasso HAL
-// plug-in (hal/PicassoAudioPlugIn.c, BSD-2-Clause-Patent), whose device UID "Speaker" is what
-// VirtualAudio routes the built-in speaker to. VirtualAudio admits a "Speaker" only with the
-// speaker-protection tap of the real one (iOS 14 VirtualAudio: exactly two input streams, the
+// plug-in (hal/PicassoAudioPlugIn.c, BSD-2-Clause-Patent). VirtualAudio admits a built-in speaker
+// only with the speaker-protection tap of the real one (iOS 14 VirtualAudio: exactly two input streams, the
 // second with 'taps' set), so the device has two silent input streams as well. It runs at 48 kHz
 // like the real speaker and converts to the 44.1 kHz the app plays.
 //
@@ -34,7 +33,9 @@ enum { kDeviceVolumeScalar = 'volm', kDeviceVolumeDecibels = 'vold', kDeviceVolu
 // VirtualAudio's speaker tap: 'taps' on the tap stream, 'tapd' (enable) on the device.
 enum { kStreamIsTap = 'taps', kDeviceTapEnable = 'tapd' };
 
-#define kDeviceUID "Speaker"
+// Not "Speaker": the codec publishes that. VirtualAudio, patched (GuestAudio.swift), takes the
+// device with this UID as the built-in speaker.
+#define kDeviceUID "Speake"
 #define kModelUID "IOSEmulAudioModel"
 static const Float64 kRates[] = {48000, 44100};
 static const Float64 kOutRate = 44100;       // the app's ring and player expect 44.1 kHz S16 stereo

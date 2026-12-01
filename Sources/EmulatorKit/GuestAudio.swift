@@ -15,10 +15,31 @@ import IPSWKit
 /// resource fork is rewritten as LZFSE chunks in the fork's own space and the decmpfs header (type,
 /// size) is changed in place. The kernel runs the plug-in because its CDHash is added to the static
 /// trust cache at boot (`trustCache(_:)`).
+///
+/// The device's UID is "Speake": VirtualAudio treats the device whose UID is "Speaker" as the
+/// built-in speaker, and the codec publishes one with that UID too. Two devices with one UID left
+/// the speaker route on the codec's (the HAL builds its aggregate from the first device with the
+/// UID) with VirtualAudio's layout taken from the plug-in's, and the route failed. So VirtualAudio's
+/// "Speaker" is shortened to "Speake" (`virtualAudioPatches`), only when the plug-in is in place.
 public enum GuestAudio {
     static let target = "Library/Audio/Plug-Ins/HAL/CarPlayHalogen.driver/CarPlayHalogen"
     /// Next to the disk: written when the plug-in is in place, so the boot adds its CDHash.
     static let marker = "guest-audio.txt"
+    static let virtualAudio = ["Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio",
+                               "System/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio"]
+
+    /// VirtualAudio's CFSTR("Speaker"), which only its PhysicalDevice factory and its is-speaker
+    /// test compare device UIDs with: the length field of the constant CFString.
+    static let virtualAudioPatches: [String: [SharedCachePatches.Patch]] = [
+        "18A373": [SharedCachePatches.Patch(
+            address: 0x5F_A3F8, original: 7, replacement: 6,
+            reason: "VirtualAudio: the built-in speaker is the device with UID \"Speake\" (CFSTR(\"Speaker\") length 7 -> 6)")],
+    ]
+
+    /// Whether `install`'s report says the plug-in is in place and VirtualAudio routes to it.
+    static func inPlace(_ report: String) -> Bool {
+        report.contains("guest audio: plug-in in place") || report.contains("guest audio: already in place")
+    }
 
     static var binary: Data? {
         Bundle.module.url(forResource: "IOSEmulAudio", withExtension: "bin").flatMap { try? Data(contentsOf: $0) }
@@ -43,7 +64,34 @@ public enum GuestAudio {
 
     /// Puts the plug-in in place. Returns report lines; a failure leaves the file as it was where
     /// it can (the checks run before anything is written).
-    static func install(container: APFSContainer) -> [String] {
+    static func install(container: APFSContainer, build: String) -> [String] {
+        guard let patches = virtualAudioPatches[build] else { return ["guest audio: no VirtualAudio patch for \(build)"] }
+        let lines = installPlugIn(container: container)
+        guard let first = lines.first, inPlace(first) else { return lines }
+        // The plug-in is inert until its CDHash is trusted, so a VirtualAudio that cannot be
+        // patched leaves the codec's speaker as it was.
+        do {
+            let volumes = try container.volumes()
+            guard let system = volumes.first(where: { $0.role == 0x1 }) ?? volumes.first,
+                  let found = virtualAudio.lazy.compactMap({ p in
+                      (try? container.compressedFile(volume: system.oid, path: p)).map { (path: p, file: $0) }
+                  }).first else {
+                return ["guest audio: VirtualAudio not found compressed; plug-in not used"]
+            }
+            let path = found.path, file = found.file
+            let report = try CompressedFilePatch.apply(patches, to: file, path: path, container: container)
+            let applied = ["patched in place", "chunk recompressed", "already patched"]
+            guard report.count == patches.count,
+                  report.allSatisfy({ line in applied.contains { line.contains($0) } }) else {
+                return ["guest audio: VirtualAudio not patched; plug-in not used"] + report
+            }
+            return lines + report
+        } catch {
+            return ["guest audio: VirtualAudio not patched (\(error)); plug-in not used"]
+        }
+    }
+
+    static func installPlugIn(container: APFSContainer) -> [String] {
         do {
             guard let plugin = binary, cdhash != nil else { return ["guest audio: plug-in not bundled"] }
             let volumes = try container.volumes()

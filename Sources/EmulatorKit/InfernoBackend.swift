@@ -138,7 +138,8 @@ public struct InfernoBackend: EmulatorBackend {
         var trustcachePath = files[trustcache]!.path
         let guestAudioMarker = dir.appendingPathComponent(GuestAudio.marker)
         if direct, ctx.hypercalls, ctx.guestAudio,
-           let state = try? String(contentsOf: guestAudioMarker, encoding: .utf8), state.contains("in place"),
+           let state = try? String(contentsOf: guestAudioMarker, encoding: .utf8),
+           GuestAudio.inPlace(state.split(separator: "\n").first.map(String.init) ?? ""),
            let original = try? Data(contentsOf: files[trustcache]!), let merged = GuestAudio.trustCache(original) {
             let out = fwDir.appendingPathComponent("StaticTrustCache.guest-audio")
             if (try? merged.write(to: out)) != nil { trustcachePath = out.path }
@@ -606,7 +607,7 @@ public struct InfernoBackend: EmulatorBackend {
                 // The guest's own audio device (GuestAudio); its CDHash goes into the trust cache at
                 // boot when the marker says it is in place.
                 if ctx.hypercalls && ctx.guestAudio {
-                    let lines = GuestAudio.install(container: container)
+                    let lines = GuestAudio.install(container: container, build: ctx.ipsw.build)
                     try? (lines.joined(separator: "\n") + "\n").write(
                         to: disk.deletingLastPathComponent().appendingPathComponent(GuestAudio.marker),
                         atomically: true, encoding: .utf8)
