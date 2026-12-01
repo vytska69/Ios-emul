@@ -424,6 +424,24 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     }
 }
 
+// Diagnostics: the first read of each (object, property, scope), with the reply's first words, so the
+// guest log shows how CoreAudio's HAL and VirtualAudio see the device.
+static void traceRead(AudioObjectID o, const AudioObjectPropertyAddress *a, OSStatus rc, UInt32 size,
+                      const void *data) {
+    static UInt64 seen[160];
+    static UInt32 nSeen;
+    const UInt64 key = ((UInt64)o << 56) ^ ((UInt64)a->mScope << 24) ^ a->mSelector ^ ((UInt64)a->mElement << 48);
+    for (UInt32 i = 0; i < nSeen; ++i) if (seen[i] == key) return;
+    if (nSeen == sizeof seen / sizeof *seen) return;
+    seen[nSeen++] = key;
+    char s[5] = {(char)(a->mSelector >> 24), (char)(a->mSelector >> 16), (char)(a->mSelector >> 8), (char)a->mSelector, 0};
+    char sc[5] = {(char)(a->mScope >> 24), (char)(a->mScope >> 16), (char)(a->mScope >> 8), (char)a->mScope, 0};
+    const UInt32 *w = data;
+    UInt32 n = size / 4;
+    LOG("read %u '%{public}s' '%{public}s' el %u: rc %d, %u bytes [%u %u %u %u %u]", o, s, sc, a->mElement, (int)rc,
+        size, n > 0 ? w[0] : 0, n > 1 ? w[1] : 0, n > 2 ? w[2] : 0, n > 3 ? w[3] : 0, n > 4 ? w[4] : 0);
+}
+
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid,
                                     const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *out) {
     (void)d; (void)pid;
@@ -446,6 +464,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     if (!hasProperty(o, a)) return kAudioHardwareUnknownPropertyError;
     pthread_mutex_lock(&gLock);
     OSStatus rc = propertyData(o, a, qs, q, inDataSize, outDataSize, outData);
+    traceRead(o, a, rc, *outDataSize, outData);
     pthread_mutex_unlock(&gLock);
     return rc;
 }
