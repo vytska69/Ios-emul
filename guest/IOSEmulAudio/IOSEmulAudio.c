@@ -18,6 +18,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -73,6 +74,10 @@ static Float64 gRate = 48000;
 static Float32 gVolume = 1.0f;
 static bool gMuted;
 static UInt32 gTapEnabled = 1;
+static UInt32 gStreamActive[3] = {1, 1, 1};  // output, input, tap
+static os_log_t gLog;
+static UInt64 gWritten;                      // frames handed over since IO started
+#define LOG(...) os_log(gLog, "IOSEmulAudio: " __VA_ARGS__)
 static int16_t gPcm[4096 * 2];               // one hypercall's worth (16 KiB)
 static UInt32 gPcmFrames;
 // Linear resampler (gRate -> kOutRate): position past the previous input frame, and that frame.
@@ -80,6 +85,7 @@ static double gPos;
 static float gPrev[2];
 
 static bool isStream(AudioObjectID o) { return o == kStream || o == kInStream || o == kTapStream; }
+static UInt32 *streamActive(AudioObjectID o) { return &gStreamActive[o == kStream ? 0 : o == kInStream ? 1 : 2]; }
 static bool validRate(Float64 r) { return r == kRates[0] || r == kRates[1]; }
 static void setRate(Float64 r) {
     mach_timebase_info_data_t tb;
@@ -152,6 +158,7 @@ static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, A
     setRate((Float64)a);
     ++gSeed;
     pthread_mutex_unlock(&gLock);
+    LOG("sample rate now %.0f", (Float64)a);
     return 0;
 }
 static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {
@@ -235,7 +242,8 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
     *out = (o == kDevice && (s == kDeviceVolumeScalar || s == kDeviceVolumeDecibels || s == kDeviceMute)) ||
            (o == kVolume && (s == kAudioLevelControlPropertyScalarValue || s == kAudioLevelControlPropertyDecibelValue)) ||
            (o == kMute && s == kAudioBooleanControlPropertyValue) ||
-           (isStream(o) && (s == kAudioStreamPropertyVirtualFormat || s == kAudioStreamPropertyPhysicalFormat)) ||
+           (isStream(o) && (s == kAudioStreamPropertyVirtualFormat || s == kAudioStreamPropertyPhysicalFormat ||
+                            s == kAudioStreamPropertyIsActive)) ||
            (o == kDevice && (s == kAudioDevicePropertyNominalSampleRate || s == kDeviceTapEnable));
     return 0;
 }
@@ -360,7 +368,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             if (o == kTapStream) REPLY_STR("Speaker Tap Stream Input");
             if (o == kInStream) REPLY_STR("Speaker Input");
             REPLY_STR("Speaker");
-        case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
+        case kAudioStreamPropertyIsActive: REPLY(UInt32, *streamActive(o));
         case kAudioStreamPropertyDirection: REPLY(UInt32, o == kStream ? 0 : 1);
         case kAudioStreamPropertyTerminalType:
             REPLY(UInt32, o == kStream ? kAudioStreamTerminalTypeSpeaker : kAudioStreamTerminalTypeUnknown);
@@ -475,6 +483,10 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     } else if ((o == kMute && s == kAudioBooleanControlPropertyValue) || (o == kDevice && s == kDeviceMute)) {
         if (inDataSize < sizeof(UInt32)) rc = kAudioHardwareBadPropertySizeError;
         else { gMuted = *(const UInt32 *)inData != 0; volume = true; }
+    } else if (isStream(o) && s == kAudioStreamPropertyIsActive) {
+        // The host turns streams it does not use off (and back on); nothing else to do here.
+        if (inDataSize < sizeof(UInt32)) rc = kAudioHardwareBadPropertySizeError;
+        else *streamActive(o) = *(const UInt32 *)inData != 0;
     } else if (o == kDevice && s == kDeviceTapEnable) {
         if (inDataSize < sizeof(UInt32)) rc = kAudioHardwareBadPropertySizeError;
         else gTapEnabled = *(const UInt32 *)inData;
@@ -489,6 +501,8 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         else rate = ((const AudioStreamBasicDescription *)inData)->mSampleRate;
     } else {
         rc = kAudioHardwareUnknownPropertyError;
+        char name[5] = {(char)(s >> 24), (char)(s >> 16), (char)(s >> 8), (char)s, 0};
+        LOG("set of unknown property '%{public}s' on object %u", name, o);
     }
     bool change = rate && rate != gRate;
     pthread_mutex_unlock(&gLock);
@@ -509,17 +523,22 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         gPos = 0;
         gPrev[0] = gPrev[1] = 0;
         gPcmFrames = 0;
+        gWritten = 0;
     }
+    UInt32 users = gIoUsers;
     pthread_mutex_unlock(&gLock);
+    LOG("StartIO client %u, %u users, %.0f Hz", client, users, gRate);
     return 0;
 }
 
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
-    (void)d; (void)client;
+    (void)d;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     if (gIoUsers) --gIoUsers;
+    UInt32 users = gIoUsers;
     pthread_mutex_unlock(&gLock);
+    LOG("StopIO client %u, %u users, %llu frames handed over", client, users, gWritten);
     return 0;
 }
 
@@ -557,7 +576,11 @@ static inline int16_t toS16(float v) {
 }
 
 static void flushPcm(void) {
-    if (gPcmFrames) hcall(HCALL_AUDIO_WRITE, (uint64_t)(uintptr_t)gPcm, (uint64_t)gPcmFrames * 4, NULL);
+    if (!gPcmFrames) return;
+    uint64_t taken = hcall(HCALL_AUDIO_WRITE, (uint64_t)(uintptr_t)gPcm, (uint64_t)gPcmFrames * 4, NULL);
+    if (!gWritten || taken != (uint64_t)gPcmFrames * 4)
+        LOG("handed over %u frames: %lld", gPcmFrames, (long long)taken);
+    gWritten += gPcmFrames;
     gPcmFrames = 0;
 }
 
@@ -619,6 +642,8 @@ __attribute__((visibility("default"))) void *IOSEMUL_FACTORY(CFAllocatorRef allo
         gOrigin = mach_absolute_time();
         // Outside the emulator the plug-in publishes no device, so it can never take the route.
         gPresent = emulatorPresent();
+        gLog = os_log_create("com.iosemul.audio", "plugin");
+        LOG("loaded, emulator %{public}s", gPresent ? "present" : "absent");
     }
     pthread_mutex_unlock(&gLock);
     return &gInterfacePtr;

@@ -605,10 +605,8 @@ public struct InfernoBackend: EmulatorBackend {
                     atomically: true, encoding: .utf8)
                 // The guest's own audio device (GuestAudio); its CDHash goes into the trust cache at
                 // boot when the marker says it is in place.
-                var guestAudioInPlace = false
                 if ctx.hypercalls && ctx.guestAudio {
                     let lines = GuestAudio.install(container: container)
-                    guestAudioInPlace = lines.contains { $0.contains("in place") }
                     try? (lines.joined(separator: "\n") + "\n").write(
                         to: disk.deletingLastPathComponent().appendingPathComponent(GuestAudio.marker),
                         atomically: true, encoding: .utf8)
@@ -659,10 +657,8 @@ public struct InfernoBackend: EmulatorBackend {
                     prebootFiles[firmware + "/FUD/Multitouch.img4"] = touchFirmware.img4
                 }
                 // The audio codec's DSP firmware (payload type 'acfw'): AppleCS42L77AudioDSP asks
-                // fud for it at boot and, without it, the codec never publishes the speaker. With
-                // the guest's own audio device in place it is left out: that device takes the
-                // speaker's UID, which VirtualAudio admits only once.
-                if !guestAudioInPlace, let codecFirmware = Self.codecFirmwareFile(ctx) {
+                // fud for it at boot and, without it, the codec never publishes the speaker.
+                if let codecFirmware = Self.codecFirmwareFile(ctx) {
                     prebootFiles[firmware + "/FUD/AudioCodecFirmware.img4"] = codecFirmware.img4
                 }
                 try container.addVolume(name: "Preboot", role: .preboot, tree: APFSContainer.Tree(
