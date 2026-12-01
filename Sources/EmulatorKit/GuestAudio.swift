@@ -88,16 +88,27 @@ public enum GuestAudio {
             guard UInt64(fork.count) <= forkLength else {
                 return ["guest audio: needs \(fork.count) bytes, \(target)'s fork has \(forkLength)"]
             }
-            // The fork keeps its length (its data-stream size stays as it is); the rest is zeros.
+            // The kernel wants the fork's size to end where the last chunk does, so the resource
+            // fork's data-stream size changes too (below); its blocks stay, the rest is zeros.
+            let forkSize = UInt64(fork.count)
             fork += Data(count: Int(forkLength) - fork.count)
             let check = APFSContainer.CompressedFile(type: 12, size: UInt64(plugin.count), fork: file.fork, inline: Data())
 
             // The decmpfs header (type and size) and the inode's uncompressed size, both in place.
             let id = try container.objectID(volume: system.oid, path: target)
-            var headerChanged = 0
+            var headerChanged = 0, forkChanged = 0
             try container.changeRecords(volume: system.oid, id: id, type: 4) { key, value in
                 let nameLength = Int(key.dropFirst(8).prefix(2).withUnsafeBytes { $0.loadUnaligned(as: UInt16.self) })
                 let name = String(decoding: key.dropFirst(10).prefix(max(0, nameLength - 1)), as: UTF8.self)
+                if name == "com.apple.ResourceFork" {
+                    // j_xattr_dstream_t after flags and length: the stream's id, then its size.
+                    let flags = value.prefix(2).withUnsafeBytes { $0.loadUnaligned(as: UInt16.self) }
+                    guard flags & 0x1 != 0, value.count >= 4 + 16 else { return false }
+                    let at = value.startIndex + 4 + 8
+                    withUnsafeBytes(of: forkSize.littleEndian) { value.replaceSubrange(at..<at + 8, with: $0) }
+                    forkChanged += 1
+                    return true
+                }
                 guard name == "com.apple.decmpfs", value.count >= 4 + 16 else { return false }
                 let flags = value.prefix(2).withUnsafeBytes { $0.loadUnaligned(as: UInt16.self) }
                 guard flags & 0x2 != 0 else { return false }                     // embedded
@@ -108,7 +119,9 @@ public enum GuestAudio {
                 headerChanged += 1
                 return true
             }
-            guard headerChanged == 1 else { return ["guest audio: decmpfs header not found (\(headerChanged))"] }
+            guard headerChanged == 1, forkChanged == 1 else {
+                return ["guest audio: decmpfs header / fork size not found (\(headerChanged), \(forkChanged))"]
+            }
             try container.changeRecords(volume: system.oid, id: id, type: 3) { _, value in
                 guard value.count >= 92 else { return false }
                 let at = value.startIndex + 84
