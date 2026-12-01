@@ -28,12 +28,18 @@ public enum GuestAudio {
     static let virtualAudio = ["Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio",
                                "System/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio"]
 
-    /// VirtualAudio's CFSTR("Speaker"), which only its PhysicalDevice factory and its is-speaker
-    /// test compare device UIDs with: the length field of the constant CFString.
+    /// VirtualAudio's "Speaker": the constant CFString its PhysicalDevice factory and is-speaker
+    /// test compare device UIDs with (its length), and the C string the speaker-protection setup
+    /// and the receiver port look the device up by (also the port's name), both cut to "Speake".
     static let virtualAudioPatches: [String: [SharedCachePatches.Patch]] = [
-        "18A373": [SharedCachePatches.Patch(
-            address: 0x5F_A3F8, original: 7, replacement: 6,
-            reason: "VirtualAudio: the built-in speaker is the device with UID \"Speake\" (CFSTR(\"Speaker\") length 7 -> 6)")],
+        "18A373": [
+            SharedCachePatches.Patch(
+                address: 0x5F_A3F8, original: 7, replacement: 6,
+                reason: "VirtualAudio: the built-in speaker is the device with UID \"Speake\" (CFSTR(\"Speaker\") length 7 -> 6)"),
+            SharedCachePatches.Patch(
+                address: 0x57_5694, original: 0x4100_7265, replacement: 0x4100_0065,
+                reason: "VirtualAudio: speaker protection finds the speaker by UID \"Speake\" (\"Speaker\" -> \"Speake\")"),
+        ],
     ]
 
     /// Whether `install`'s report says the plug-in is in place and VirtualAudio routes to it.
