@@ -14,19 +14,15 @@
 //
 // Built by scripts/build-guest-audio.sh; the installer puts it in place of CarPlayHalogen.driver's
 // executable (GuestAudio.swift) and adds its CDHash to the trust cache.
-#include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
-#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 #include <math.h>
 
 enum { kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kStream = 3, kVolume = 4, kMute = 5,
@@ -137,170 +133,9 @@ static ULONG AddRef(void *self) { (void)self; return atomic_fetch_add(&gRefs, 1)
 static ULONG Release(void *self) { (void)self; unsigned r = atomic_load(&gRefs); if (r) r = atomic_fetch_sub(&gRefs, 1) - 1; return r; }
 
 // ---- plug-in --------------------------------------------------------------------------------------
-// Diagnostics: watch the HAL's device list from inside mediaserverd and log every device once, and
-// every aggregate (VirtualAudio's route devices) each time it changes, with its sub-devices and
-// streams. Found at run time so the plug-in does not link the HAL client API.
-typedef OSStatus (*GetDataFn)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
-typedef OSStatus (*AddListenerFn)(AudioObjectID, const AudioObjectPropertyAddress *, AudioObjectPropertyListenerProc, void *);
-static GetDataFn gGetData;
-static AddListenerFn gAddListener;
-static pthread_mutex_t gSpyLock = PTHREAD_MUTEX_INITIALIZER;
-
-static void spyString(AudioObjectID o, AudioObjectPropertySelector s, char *out, size_t n) {
-    AudioObjectPropertyAddress a = {s, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster};
-    CFStringRef str = NULL;
-    UInt32 size = sizeof str;
-    out[0] = 0;
-    if (gGetData(o, &a, 0, NULL, &size, &str) == 0 && str) {
-        CFStringGetCString(str, out, (CFIndex)n, kCFStringEncodingUTF8);
-        CFRelease(str);
-    }
-}
-
-static UInt32 spyIDs(AudioObjectID o, AudioObjectPropertySelector s, AudioObjectPropertyScope scope,
-                     AudioObjectID *ids, UInt32 max) {
-    AudioObjectPropertyAddress a = {s, scope, kAudioObjectPropertyElementMaster};
-    UInt32 size = max * (UInt32)sizeof *ids;
-    if (gGetData(o, &a, 0, NULL, &size, ids) != 0) return 0;
-    return size / (UInt32)sizeof *ids;
-}
-
-static UInt32 spyU32(AudioObjectID o, AudioObjectPropertySelector s, AudioObjectPropertyScope scope) {
-    AudioObjectPropertyAddress a = {s, scope, kAudioObjectPropertyElementMaster};
-    UInt32 v = 0xffffffff, size = sizeof v;
-    gGetData(o, &a, 0, NULL, &size, &v);
-    return v;
-}
-
-static void spyStreams(AudioObjectID dev, const char *what) {
-    static const AudioObjectPropertyScope scopes[2] = {kAudioObjectPropertyScopeOutput, kAudioObjectPropertyScopeInput};
-    for (int k = 0; k < 2; ++k) {
-        AudioObjectID st[16];
-        UInt32 n = spyIDs(dev, kAudioDevicePropertyStreams, scopes[k], st, 16);
-        char line[400];
-        int len = snprintf(line, sizeof line, "%s %u %s streams %u:", what, dev, k ? "in" : "out", n);
-        for (UInt32 i = 0; i < n && len < (int)sizeof line - 40; ++i)
-            len += snprintf(line + len, sizeof line - (size_t)len, " %u(ch %u dir %u taps %u)", st[i],
-                            spyU32(st[i], kAudioStreamPropertyStartingChannel, kAudioObjectPropertyScopeGlobal),
-                            spyU32(st[i], kAudioStreamPropertyDirection, kAudioObjectPropertyScopeGlobal),
-                            spyU32(st[i], kStreamIsTap, kAudioObjectPropertyScopeGlobal));
-        LOG("spy %{public}s", line);
-    }
-}
-
-static void spyAggregate(AudioObjectID agg) {
-    char name[96], uid[96];
-    spyString(agg, kAudioObjectPropertyName, name, sizeof name);
-    AudioObjectID subs[8];
-    UInt32 n = spyIDs(agg, kAudioAggregateDevicePropertyActiveSubDeviceList, kAudioObjectPropertyScopeGlobal, subs, 8);
-    LOG("spy aggregate %u '%{public}s': %u sub-devices", agg, name, n);
-    spyStreams(agg, "aggregate");
-    for (UInt32 i = 0; i < n; ++i) {
-        spyString(subs[i], kAudioDevicePropertyDeviceUID, uid, sizeof uid);
-        LOG("spy   sub-device %u uid '%{public}s'", subs[i], uid);
-        spyStreams(subs[i], "  sub-device");
-    }
-}
-
-static OSStatus spyAggregateChanged(AudioObjectID o, UInt32 n, const AudioObjectPropertyAddress *a, void *c) {
-    (void)n; (void)c;
-    static UInt32 dumps;
-    if (a[0].mSelector != kAudioDevicePropertyStreams &&
-        a[0].mSelector != kAudioAggregateDevicePropertyActiveSubDeviceList) return 0;
-    pthread_mutex_lock(&gSpyLock);
-    if (dumps++ < 60) spyAggregate(o);
-    pthread_mutex_unlock(&gSpyLock);
-    return 0;
-}
-
-static OSStatus spyDevicesChanged(AudioObjectID o, UInt32 n, const AudioObjectPropertyAddress *a, void *c) {
-    (void)o; (void)n; (void)a; (void)c;
-    static AudioObjectID seen[256];
-    static UInt32 nSeen;
-    AudioObjectID devs[64];
-    pthread_mutex_lock(&gSpyLock);
-    UInt32 count = spyIDs(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, devs, 64);
-    for (UInt32 i = 0; i < count; ++i) {
-        bool known = false;
-        for (UInt32 j = 0; j < nSeen; ++j) known |= seen[j] == devs[i];
-        if (known || nSeen == sizeof seen / sizeof *seen) continue;
-        seen[nSeen++] = devs[i];
-        char name[96], uid[96];
-        spyString(devs[i], kAudioObjectPropertyName, name, sizeof name);
-        spyString(devs[i], kAudioDevicePropertyDeviceUID, uid, sizeof uid);
-        LOG("spy device %u '%{public}s' uid '%{public}s' class '%x'", devs[i], name, uid,
-            spyU32(devs[i], kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal));
-        if (spyU32(devs[i], kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal) == kAudioAggregateDeviceClassID) {
-            spyAggregate(devs[i]);
-            static const AudioObjectPropertyAddress watch[2] = {
-                {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard},
-                {kAudioAggregateDevicePropertyActiveSubDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster}};
-            gAddListener(devs[i], &watch[0], spyAggregateChanged, NULL);
-            gAddListener(devs[i], &watch[1], spyAggregateChanged, NULL);
-        } else {
-            spyStreams(devs[i], "device");
-        }
-    }
-    pthread_mutex_unlock(&gSpyLock);
-    return 0;
-}
-
-// Our own device as the HAL sees it: log its streams whenever they change, often at first.
-static void *spyOwn(void *arg) {
-    (void)arg;
-    char last[400] = "";
-    for (int i = 0; i < 3000; ++i) {
-        usleep(i < 1200 ? 100000 : 1000000);
-        // VirtualAudio hides the physical devices from the HAL's device list and UID lookup: find
-        // ours by asking each object ID for its UID.
-        static AudioObjectID dev;
-        for (AudioObjectID id = 2; !dev && id < 400; ++id) {
-            char u[32];
-            spyString(id, kAudioDevicePropertyDeviceUID, u, sizeof u);
-            if (!strcmp(u, kDeviceUID)) dev = id;
-        }
-        if (!dev) continue;
-        AudioObjectID in[16], out[16];
-        UInt32 ni = spyIDs(dev, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, in, 16);
-        UInt32 no = spyIDs(dev, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, out, 16);
-        char line[400];
-        int len = snprintf(line, sizeof line, "device %u: out", dev);
-        for (UInt32 k = 0; k < no && len < 300; ++k) len += snprintf(line + len, sizeof line - (size_t)len, " %u", out[k]);
-        len += snprintf(line + len, sizeof line - (size_t)len, ", in");
-        for (UInt32 k = 0; k < ni && len < 300; ++k) len += snprintf(line + len, sizeof line - (size_t)len, " %u", in[k]);
-        if (strcmp(line, last)) {
-            strcpy(last, line);
-            LOG("spy own %{public}s", line);
-        }
-    }
-    return NULL;
-}
-
-static void *spyStart(void *arg) {
-    (void)arg;
-    pthread_t t;
-    if (pthread_create(&t, NULL, spyOwn, NULL) == 0) pthread_detach(t);
-    // The HAL is still loading plug-ins while Initialize runs; start once it is up.
-    sleep(20);
-    static const AudioObjectPropertyAddress devices = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
-                                                       kAudioObjectPropertyElementMaster};
-    OSStatus rc = gAddListener(kAudioObjectSystemObject, &devices, spyDevicesChanged, NULL);
-    LOG("spy listening for devices: %d", (int)rc);
-    spyDevicesChanged(kAudioObjectSystemObject, 1, &devices, NULL);
-    return NULL;
-}
-
 static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host) {
     (void)d;
     gHost = host;
-    gGetData = (GetDataFn)dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
-    gAddListener = (AddListenerFn)dlsym(RTLD_DEFAULT, "AudioObjectAddPropertyListener");
-    if (gGetData && gAddListener) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, spyStart, NULL) == 0) pthread_detach(t);
-    } else {
-        LOG("spy: HAL client API not found");
-    }
     return 0;
 }
 static OSStatus CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef a, const AudioServerPlugInClientInfo *b, AudioObjectID *c) {
@@ -358,8 +193,7 @@ static bool hasProperty(AudioObjectID o, const AudioObjectPropertyAddress *a) {
         case kDeviceVolumeScalar: case kDeviceVolumeDecibels: case kDeviceVolumeRangeDecibels: case kDeviceMute:
             return isMasterOutput(a);
         case kDeviceTapEnable:
-            // Experiment: the HAL gives the device a third input stream of its own; see whether
-            // offering 'tapd' is what makes it.
+            // Not offered: VirtualAudio routes to the device without it.
             return false;
         case kAudioObjectPropertyManufacturer: case kAudioDevicePropertyDeviceUID: case kAudioDevicePropertyModelUID:
         case kAudioObjectPropertyModelName: case kAudioDevicePropertyTransportType: case kAudioDevicePropertyRelatedDevices:
@@ -595,24 +429,6 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     }
 }
 
-// Diagnostics: the first read of each (object, property, scope), with the reply's first words, so the
-// guest log shows how CoreAudio's HAL and VirtualAudio see the device.
-static void traceRead(AudioObjectID o, const AudioObjectPropertyAddress *a, OSStatus rc, UInt32 size,
-                      const void *data) {
-    static UInt64 seen[160];
-    static UInt32 nSeen;
-    const UInt64 key = ((UInt64)o << 56) ^ ((UInt64)a->mScope << 24) ^ a->mSelector ^ ((UInt64)a->mElement << 48);
-    for (UInt32 i = 0; i < nSeen; ++i) if (seen[i] == key) return;
-    if (nSeen == sizeof seen / sizeof *seen) return;
-    seen[nSeen++] = key;
-    char s[5] = {(char)(a->mSelector >> 24), (char)(a->mSelector >> 16), (char)(a->mSelector >> 8), (char)a->mSelector, 0};
-    char sc[5] = {(char)(a->mScope >> 24), (char)(a->mScope >> 16), (char)(a->mScope >> 8), (char)a->mScope, 0};
-    const UInt32 *w = data;
-    UInt32 n = size / 4;
-    LOG("read %u '%{public}s' '%{public}s' el %u: rc %d, %u bytes [%u %u %u %u %u]", o, s, sc, a->mElement, (int)rc,
-        size, n > 0 ? w[0] : 0, n > 1 ? w[1] : 0, n > 2 ? w[2] : 0, n > 3 ? w[3] : 0, n > 4 ? w[4] : 0);
-}
-
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid,
                                     const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 *out) {
     (void)d; (void)pid;
@@ -635,7 +451,6 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     if (!hasProperty(o, a)) return kAudioHardwareUnknownPropertyError;
     pthread_mutex_lock(&gLock);
     OSStatus rc = propertyData(o, a, qs, q, inDataSize, outDataSize, outData);
-    traceRead(o, a, rc, *outDataSize, outData);
     pthread_mutex_unlock(&gLock);
     return rc;
 }
@@ -663,15 +478,6 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     UInt32 s = a->mSelector;
     bool volume = false;
     Float64 rate = 0;
-    {
-        static atomic_uint sets;
-        if (atomic_fetch_add(&sets, 1) < 120) {
-            char n[5] = {(char)(s >> 24), (char)(s >> 16), (char)(s >> 8), (char)s, 0};
-            char sc[5] = {(char)(a->mScope >> 24), (char)(a->mScope >> 16), (char)(a->mScope >> 8), (char)a->mScope, 0};
-            LOG("set %u '%{public}s' '%{public}s' %u bytes [%u]", o, n, sc, inDataSize,
-                inDataSize >= 4 ? *(const UInt32 *)inData : 0);
-        }
-    }
     pthread_mutex_lock(&gLock);
     OSStatus rc = 0;
     if ((o == kVolume && s == kAudioLevelControlPropertyScalarValue) || (o == kDevice && s == kDeviceVolumeScalar)) {
