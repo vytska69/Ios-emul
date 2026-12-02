@@ -123,8 +123,17 @@ Telefone (iPhone 16e, iOS 27.2, JIT per StikDebug) iPhone 11 mašina pasiekia t�
   srautais, iš kurių antrasis yra tap'as ('taps' = 1). CI (boot-test 46793798806): maršrutas eina į
   „Speake“, plug-in'as perjungia į 44,1 kHz, StartIO, per skambėjimą perduodama ~218–245 tūkst.
   kadrų, QEMU gauna ~44 100 kadrų/s, numestų 0. Trūkių heuristika (`rawclicks.py`) skambučio
-  melodijoje – 29–30/s (per MCA buvo 46/s); dalis jų gali būti pačios melodijos. Kaip skamba
-  telefone, dar netikrinta.
+  melodijoje – 29–30/s (per MCA buvo 46/s); dalis jų gali būti pačios melodijos.
+  Įrašas (`guest-audio.wav` boot-test artefakte) parodė, kad garsas „šokinėja“: ~22 % garso blokų
+  kartojasi lygiai po 16384 kadrų (žiedo dydis, kurį HAL'as nustato pagal ZeroTimeStampPeriod). Kai
+  iOS grotuvas vėluoja, toje žiedo vietoje lieka ankstesnio rato garsas. Plug-in'as dabar kiekvieną
+  32 kadrų gabalą lygina su tuo, kas toje žiedo vietoje buvo prieš ratą, ir tokį išleidžia kaip
+  tylą; savo žiedo dalį po ciklo išvalo. Saugos poslinkis padidintas iki 4096 kadrų. Be to, HAL'as
+  savo įvesties srautą prideda kartais prieš VirtualAudio patikrinimą, kartais po jo (lenktynė), tad
+  VirtualAudio dar pataisytas: garsiakalbis gali turėti 2 arba 3 įvesties srautus, o tap'as yra
+  paskutinis (0x3695BC, 0x36AB70–0x36AB94, 0x2AA2E8, 0x2AA304). CI (boot-test 46858196046):
+  pasikartojimų 0 iš 6858 blokų, trūkių 6/s, tylos skylių 1,8/s (4,9 % garso laiko). Klausant
+  šokinėjimo nebeliko, girdisi tik trumpos tylos.
 - **Garsas per USB (bandoma).** Vietoj MCA iOS gali groti į QEMU `usb-audio` (USB host režimu,
   `-device usb-audio,bus=usb-bus.1,port=1`). Taip garsą stumia pati iOS, kaip vphone-cli virtio-snd,
   todėl neužpildytų blokų nėra. Reikėjo: xHCI „Set Latency Tolerance“ komandos (0115), pavėluotų
