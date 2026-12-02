@@ -251,12 +251,15 @@ static void *spyOwn(void *arg) {
     char last[400] = "";
     for (int i = 0; i < 3000; ++i) {
         usleep(i < 1200 ? 100000 : 1000000);
-        CFStringRef uid = CFSTR(kDeviceUID);
-        AudioObjectID dev = 0;
-        UInt32 size = sizeof dev;
-        AudioObjectPropertyAddress a = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal,
-                                        kAudioObjectPropertyElementMaster};
-        if (gGetData(kAudioObjectSystemObject, &a, sizeof uid, &uid, &size, &dev) != 0 || !dev) continue;
+        // VirtualAudio hides the physical devices from the HAL's device list and UID lookup: find
+        // ours by asking each object ID for its UID.
+        static AudioObjectID dev;
+        for (AudioObjectID id = 2; !dev && id < 400; ++id) {
+            char u[32];
+            spyString(id, kAudioDevicePropertyDeviceUID, u, sizeof u);
+            if (!strcmp(u, kDeviceUID)) dev = id;
+        }
+        if (!dev) continue;
         AudioObjectID in[16], out[16];
         UInt32 ni = spyIDs(dev, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, in, 16);
         UInt32 no = spyIDs(dev, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, out, 16);
@@ -355,7 +358,9 @@ static bool hasProperty(AudioObjectID o, const AudioObjectPropertyAddress *a) {
         case kDeviceVolumeScalar: case kDeviceVolumeDecibels: case kDeviceVolumeRangeDecibels: case kDeviceMute:
             return isMasterOutput(a);
         case kDeviceTapEnable:
-            return true;
+            // Experiment: the HAL gives the device a third input stream of its own; see whether
+            // offering 'tapd' is what makes it.
+            return false;
         case kAudioObjectPropertyManufacturer: case kAudioDevicePropertyDeviceUID: case kAudioDevicePropertyModelUID:
         case kAudioObjectPropertyModelName: case kAudioDevicePropertyTransportType: case kAudioDevicePropertyRelatedDevices:
         case kAudioDevicePropertyClockDomain: case kAudioDevicePropertyDeviceIsAlive: case kAudioDevicePropertyDeviceIsRunning:
