@@ -8,7 +8,7 @@ pačiu keliu.
 
 | Įrenginys, iOS | Kur pasiekia | Kas stabdo |
 |---|---|---|
-| iPhone 11 (A13), 14.0, tiesioginis įdiegimas | Su „Skip setup“: pagrindinis ekranas, programėlės, valdymo centras, Spotlight, garsas (CI: ekranas per ~6–8 min.). Be jo: sąrankos ekranas „Hello“ | Greitis, garso traškesiai, tinklo nėra (žr. žemiau) |
+| iPhone 11 (A13), 14.0, tiesioginis įdiegimas | Su „Skip setup“: pagrindinis ekranas, programėlės, valdymo centras, Spotlight, garsas (CI: ekranas per ~6–8 min.). Be jo: sąrankos ekranas „Hello“ | Greitis, tinklo nėra; garsas dabar per svečio plug-in'ą, traškesiai telefone dar netikrinti (žr. žemiau) |
 | iPhone 11, 14.0, restore režimas | Restore ramdisk iki `launchd` | Reikia restore šeimininko (USB per TCP) |
 | iPhone 6s / 6s Plus (A9), 15.8 | IOKit: AIC, AES, SPI, I2C, PCIe, NVMe | „Kernel data abort“ po `AppleSynopsysMIPIDSIController::start` |
 | iPhone XR (A12), 14.0, ant iPhone 11 mašinos | Mašina susikuria, MMU įsijungia | Panika `rtclock` inicializacijoje, dar prieš serial išvestį |
@@ -106,6 +106,25 @@ Telefone (iPhone 16e, iOS 27.2, JIT per StikDebug) iPhone 11 mašina pasiekia t�
   tempas (0144, `QEMU_MCA_ADAPT=1`) nusėda ties ~71 %, bet trūkių lieka 59–75/s (tempo kaita
   iOS trukdo). Pradžios laiko žyma pradėjus groti (0145, `QEMU_SIO_START_TS=1`): 58–75/s, be
   pokyčio. Visi lieka išjungti; numatytas būdas nekeičiamas.
+- **Garsas per svečio HAL plug-in'ą (veikia, 2026-12-01).** iOS viduje įdiegiamas mūsų
+  CoreAudio HAL plug-in'as (`guest/IOSEmulAudio`, binaras `Sources/EmulatorKit/Resources`), kuris
+  sumaišytą garsą perduoda QEMU per hypercall'ą (`hint #127`, x16 = 18 AUDIO_WRITE, 44,1 kHz S16
+  stereo; patch 0146) tiesiai į programos garso žiedą. Taip nebereikia MCA, kuriam iOS turi laiku
+  pagaminti kiekvieną bloką. Įdiegimas (`GuestAudio.install`): plug-in'as pakeičia
+  `CarPlayHalogen.driver` vykdomąjį failą (APFS decmpfs LZFSE perrašoma vietoje), o jo CDHash
+  įrašomas į statinį trust cache. Įrenginio UID – „Speake“, nes kodekas irgi skelbia „Speaker“, o
+  HAL'as agregatą kuria iš pirmo įrenginio su tuo UID. VirtualAudio (18A373) pataisoma keturiose
+  vietose: CFSTR("Speaker") ilgis 7 → 6 (0x5FA3F8); C eilutė „Speaker“ → „Speake“ (0x575694),
+  kad garsiakalbio apsauga ir imtuvo prievadas rastų įrenginį; ir du srautų skaičiaus patikrinimai
+  (0x2D427C, 0x394AB0) be išimties. Pastarieji reikalingi, nes HAL'as, VirtualAudio'ui jau
+  suskaičiavus įrenginio srautus, prideda savo įvesties srautą (1-as kanalas), ir agregatas turi
+  vienu srautu daugiau nei VirtualAudio šablonas. Šablonas nustato tik savo srautus, tad perteklinis
+  lieka tokios būsenos, kokią pranešė HAL'as. VirtualAudio įrenginį priima tik su dviem įvesties
+  srautais, iš kurių antrasis yra tap'as ('taps' = 1). CI (boot-test 46793798806): maršrutas eina į
+  „Speake“, plug-in'as perjungia į 44,1 kHz, StartIO, per skambėjimą perduodama ~218–245 tūkst.
+  kadrų, QEMU gauna ~44 100 kadrų/s, numestų 0. Trūkių heuristika (`rawclicks.py`) skambučio
+  melodijoje – 29–30/s (per MCA buvo 46/s); dalis jų gali būti pačios melodijos. Kaip skamba
+  telefone, dar netikrinta.
 - **Garsas per USB (bandoma).** Vietoj MCA iOS gali groti į QEMU `usb-audio` (USB host režimu,
   `-device usb-audio,bus=usb-bus.1,port=1`). Taip garsą stumia pati iOS, kaip vphone-cli virtio-snd,
   todėl neužpildytų blokų nėra. Reikėjo: xHCI „Set Latency Tolerance“ komandos (0115), pavėluotų
