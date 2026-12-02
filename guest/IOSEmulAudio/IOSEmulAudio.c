@@ -40,7 +40,9 @@ enum { kStreamIsTap = 'taps', kDeviceTapEnable = 'tapd' };
 static const Float64 kRates[] = {48000, 44100};
 static const Float64 kOutRate = 44100;       // the app's ring and player expect 44.1 kHz S16 stereo
 static const UInt32 kZeroPeriod = 16384;     // frames between zero time stamps
-static const UInt32 kSafetyFrames = 512;
+// How far ahead of the device's time the HAL mixes. The emulated iPhone's IO threads wake late;
+// with ~12 ms of slack whole cycles went out as silence (the ringtone broke up every 20-50 ms).
+static const UInt32 kSafetyFrames = 4096;
 static const UInt32 kLatencyFrames = 2048;
 static const Float32 kMinDb = -40;
 
