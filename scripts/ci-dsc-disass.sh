@@ -51,6 +51,10 @@ for a in ${XREF_ADDRS:-}; do
     echo "==== xrefs $a"
     "$ipsw" dyld xref "$dsc" "$a" ${XREF_IMAGE:+--image "$XREF_IMAGE"} 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -v 'failed to parse objc' | head -20
 done
+# A2S="0x18982fe30 ...": the image and symbol each address falls in (e.g. sampled user-space PCs).
+for a in ${A2S:-}; do
+    echo "==== a2s $a $("$ipsw" dyld a2s "$dsc" "$a" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -v 'failed to parse objc' | tr '\n' ' ' | cut -c1-200)"
+done
 # GREP_IMAGE=QuartzCore GREP_ASM=regex: lines of that image's disassembly matching the regex, with
 # the 12 instructions before and 6 after each (e.g. 'movk\tw[0-9]+, #0x2642' for a four-char code).
 if [ -n "${GREP_IMAGE:-}" ]; then
