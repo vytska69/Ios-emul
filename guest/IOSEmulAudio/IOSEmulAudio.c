@@ -79,7 +79,6 @@ static Float64 gRate = 48000;
 static Float32 gVolume = 1.0f;
 static bool gMuted;
 static UInt32 gTapEnabled = 1;
-static atomic_bool gHalAddedInput;  // the HAL has given the device an input stream of its own
 static UInt32 gStreamActive[3] = {1, 1, 1};  // output, input, tap
 static os_log_t gLog;
 static UInt64 gWritten;                      // frames handed over since IO started
@@ -270,17 +269,6 @@ static void *spyOwn(void *arg) {
         len += snprintf(line + len, sizeof line - (size_t)len, ", in");
         for (UInt32 k = 0; k < ni && len < 300; ++k) len += snprintf(line + len, sizeof line - (size_t)len, " %u", in[k]);
         if (strcmp(line, last)) {
-            // The HAL changed the device's streams behind VirtualAudio's back: say the streams
-            // changed so it reads them again.
-            if (last[0] && gHost && ni >= 3 && !atomic_load(&gHalAddedInput)) {
-                atomic_store(&gHalAddedInput, true);
-                AudioObjectPropertyAddress changed[3] = {
-                    {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster},
-                    {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMaster},
-                    {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMaster}};
-                gHost->PropertiesChanged(gHost, kDevice, 3, changed);
-                LOG("spy own: the HAL added an input stream; withdrew ours and told the host");
-            }
             strcpy(last, line);
             LOG("spy own %{public}s", line);
         }
@@ -433,11 +421,9 @@ static UInt32 ownedObjects(AudioObjectID o, AudioObjectPropertyScope scope, Audi
     if (o == kPlugIn) list[n++] = kDevice;
     else if (o == kDevice) {
         if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kStream; list[n++] = kVolume; list[n++] = kMute; }
-        // Input: VirtualAudio admits the speaker with two input streams, the second the tap. Once
-        // it has, the HAL adds an input stream of its own (starting channel 1, first), so the plain
-        // input stream is then withdrawn and the device keeps two (see spyOwn).
+        // Input: VirtualAudio admits the speaker with two input streams, the second the tap.
         if (scope != kAudioObjectPropertyScopeOutput) {
-            if (!atomic_load(&gHalAddedInput)) list[n++] = kInStream;
+            list[n++] = kInStream;
             list[n++] = kTapStream;
         }
     }

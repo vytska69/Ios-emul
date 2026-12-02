@@ -39,6 +39,16 @@ public enum GuestAudio {
             SharedCachePatches.Patch(
                 address: 0x57_5694, original: 0x4100_7265, replacement: 0x4100_0065,
                 reason: "VirtualAudio: speaker protection finds the speaker by UID \"Speake\" (\"Speaker\" -> \"Speake\")"),
+            // The HAL adds an input stream of its own to the device once VirtualAudio has counted
+            // its streams, so the route aggregate has one more than VirtualAudio's usage template.
+            // The template only sets the streams it has, so the check need not throw (the extra
+            // stream keeps the usage the HAL reported).
+            SharedCachePatches.Patch(
+                address: 0x2D_427C, original: 0x5400_6A81, replacement: 0xD503_201F,
+                reason: "VirtualAudio: a route aggregate with more streams than the usage template is fine (b.ne throw -> nop)"),
+            SharedCachePatches.Patch(
+                address: 0x39_4AB0, original: 0x5400_27A1, replacement: 0xD503_201F,
+                reason: "VirtualAudio: the same stream-count check in the other aggregate's usage (b.ne throw -> nop)"),
         ],
     ]
 
