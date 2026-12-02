@@ -80,6 +80,7 @@ static UInt32 gTapEnabled = 1;
 static UInt32 gStreamActive[3] = {1, 1, 1};  // output, input, tap
 static os_log_t gLog;
 static UInt64 gWritten;                      // frames handed over since IO started
+static UInt64 gStale, gCycles;              // IO cycles found stale (see dropStale), and all of them
 #define LOG(...) os_log(gLog, "IOSEmulAudio: " __VA_ARGS__)
 static int16_t gPcm[4096 * 2];               // one hypercall's worth (16 KiB)
 static UInt32 gPcmFrames;
@@ -618,7 +619,6 @@ static void writeMix(const float *in, UInt32 frames) {
 // as silence. The ring is cleared after each cycle too, so a late cycle reads silence anyway.
 enum { kRingFrames = 16384 };   // the zero time stamp period, which the HAL sizes its ring by
 static float gHist[kRingFrames * 2];
-static UInt64 gStale, gCycles;
 
 static void dropStale(float *mix, UInt32 frames, Float64 sampleTime) {
     if (frames == 0 || frames > kRingFrames || sampleTime < 0) return;
