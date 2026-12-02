@@ -42,7 +42,7 @@ static const Float64 kOutRate = 44100;       // the app's ring and player expect
 static const UInt32 kZeroPeriod = 16384;     // frames between zero time stamps
 // How far ahead of the device's time the HAL mixes. The emulated iPhone's IO threads wake late;
 // with ~12 ms of slack whole cycles went out as silence (the ringtone broke up every 20-50 ms).
-static const UInt32 kSafetyFrames = 4096;
+static const UInt32 kSafetyFrames = 1024;   // experiment: 4096 kept 4.9% gaps, 8192 43%
 static const UInt32 kLatencyFrames = 2048;
 static const Float32 kMinDb = -40;
 
