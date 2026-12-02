@@ -49,6 +49,29 @@ public enum GuestAudio {
             SharedCachePatches.Patch(
                 address: 0x39_4AB0, original: 0x5400_27A1, replacement: 0xD503_201F,
                 reason: "VirtualAudio: the same stream-count check in the other aggregate's usage (b.ne throw -> nop)"),
+            // Whether VirtualAudio sees the device before or after the HAL's extra input stream is
+            // a race: the speaker must then have two or three input streams, the tap the last.
+            SharedCachePatches.Patch(
+                address: 0x36_95BC, original: 0x7100_0C1F, replacement: 0x7100_101F,
+                reason: "VirtualAudio: the speaker may have three input streams (cmp w0, #3 -> #4)"),
+            SharedCachePatches.Patch(
+                address: 0x36_AB70, original: 0xAA00_03E8, replacement: 0xAA00_03F4,
+                reason: "VirtualAudio: tap check keeps the input stream count (mov x20, x0)"),
+            SharedCachePatches.Patch(
+                address: 0x36_AB78, original: 0x7100_091F, replacement: 0x7100_0A9F,
+                reason: "VirtualAudio: tap check wants at least two input streams (cmp w20, #2)"),
+            SharedCachePatches.Patch(
+                address: 0x36_AB7C, original: 0x5400_0421, replacement: 0x5400_0423,
+                reason: "VirtualAudio: tap check wants at least two input streams (b.ne -> b.lo)"),
+            SharedCachePatches.Patch(
+                address: 0x36_AB94, original: 0x5280_0022, replacement: 0x5100_0682,
+                reason: "VirtualAudio: the tap is the last input stream (mov w2, #1 -> sub w2, w20, #1)"),
+            SharedCachePatches.Patch(
+                address: 0x2A_A2E8, original: 0x7100_041F, replacement: 0x7100_0402,
+                reason: "VirtualAudio: the speaker's tap listener takes the last input stream (cmp w0, #1 -> subs w2, w0, #1)"),
+            SharedCachePatches.Patch(
+                address: 0x2A_A304, original: 0x5280_0022, replacement: 0xD503_201F,
+                reason: "VirtualAudio: the speaker's tap listener takes the last input stream (mov w2, #1 -> nop)"),
         ],
     ]
 
