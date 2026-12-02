@@ -269,6 +269,16 @@ static void *spyOwn(void *arg) {
         len += snprintf(line + len, sizeof line - (size_t)len, ", in");
         for (UInt32 k = 0; k < ni && len < 300; ++k) len += snprintf(line + len, sizeof line - (size_t)len, " %u", in[k]);
         if (strcmp(line, last)) {
+            // The HAL changed the device's streams behind VirtualAudio's back: say the streams
+            // changed so it reads them again.
+            if (last[0] && gHost) {
+                AudioObjectPropertyAddress changed[3] = {
+                    {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMaster},
+                    {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMaster},
+                    {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMaster}};
+                gHost->PropertiesChanged(gHost, kDevice, 3, changed);
+                LOG("spy own: told the host the streams changed");
+            }
             strcpy(last, line);
             LOG("spy own %{public}s", line);
         }
@@ -421,7 +431,10 @@ static UInt32 ownedObjects(AudioObjectID o, AudioObjectPropertyScope scope, Audi
     if (o == kPlugIn) list[n++] = kDevice;
     else if (o == kDevice) {
         if (scope != kAudioObjectPropertyScopeInput) { list[n++] = kStream; list[n++] = kVolume; list[n++] = kMute; }
-        if (scope != kAudioObjectPropertyScopeOutput) { list[n++] = kInStream; list[n++] = kTapStream; }
+        // Input: the tap stream only. When VirtualAudio takes the device on, the HAL gives it an
+        // input stream of its own (starting channel 1) ahead of ours, which makes the two input
+        // streams VirtualAudio's speaker path wants, the second of them the tap.
+        if (scope != kAudioObjectPropertyScopeOutput) list[n++] = kTapStream;
     }
     return n;
 }
