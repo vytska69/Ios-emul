@@ -80,7 +80,7 @@ static UInt32 gTapEnabled = 1;
 static UInt32 gStreamActive[3] = {1, 1, 1};  // output, input, tap
 static os_log_t gLog;
 static UInt64 gWritten;                      // frames handed over since IO started
-static UInt64 gStale, gCycles;              // IO cycles found stale (see dropStale), and all of them
+static UInt64 gStale, gCycles;              // frames found stale (see dropStale), and IO cycles
 #define LOG(...) os_log(gLog, "IOSEmulAudio: " __VA_ARGS__)
 static int16_t gPcm[4096 * 2];               // one hypercall's worth (16 KiB)
 static UInt32 gPcmFrames;
@@ -548,7 +548,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     if (gIoUsers) --gIoUsers;
     UInt32 users = gIoUsers;
     pthread_mutex_unlock(&gLock);
-    LOG("StopIO client %u, %u users, %llu frames handed over, %llu of %llu cycles stale", client, users, gWritten, gStale, gCycles);
+    LOG("StopIO client %u, %u users, %llu frames handed over, %llu stale frames in %llu cycles", client, users, gWritten, gStale, gCycles);
     return 0;
 }
 
@@ -613,27 +613,35 @@ static void writeMix(const float *in, UInt32 frames) {
     if (frames) { gPrev[0] = in[(frames - 1) * 2]; gPrev[1] = in[(frames - 1) * 2 + 1]; }
 }
 
-// The HAL mixes into a ring of kRingFrames. When the emulated iPhone's clients are late, a cycle's
-// part of the ring still holds what was mixed there one ring ago and the sound jumped back ~0.37 s.
-// Keep what each ring position last held; a cycle that is exactly that again is stale and goes out
-// as silence. The ring is cleared after each cycle too, so a late cycle reads silence anyway.
-enum { kRingFrames = 16384 };   // the zero time stamp period, which the HAL sizes its ring by
+// A ring of kRingFrames sits between the emulated iPhone's players and this device. When a player
+// is late, part of a cycle still holds what was there one ring earlier, and the sound jumped back
+// ~0.37 s (every repeat in the captured ringtone was exactly kRingFrames back, starting anywhere in
+// a cycle). Keep what each ring position last held, and send a stretch that is exactly that again
+// as silence. The device's own ring is cleared after each cycle too.
+enum { kRingFrames = 16384,   // the zero time stamp period, which the HAL sizes its ring by
+       kStaleBlock = 32 };    // frames compared at a time
 static float gHist[kRingFrames * 2];
 
 static void dropStale(float *mix, UInt32 frames, Float64 sampleTime) {
     if (frames == 0 || frames > kRingFrames || sampleTime < 0) return;
-    const UInt32 at = (UInt32)((UInt64)sampleTime % kRingFrames);
-    const UInt32 first = frames < kRingFrames - at ? frames : kRingFrames - at;
-    const size_t a = (size_t)first * 2 * sizeof(float), b = (size_t)(frames - first) * 2 * sizeof(float);
     ++gCycles;
-    bool silent = true;
-    for (UInt32 i = 0; i < frames * 2 && silent; ++i) silent = mix[i] == 0;
-    bool stale = !silent && !memcmp(mix, gHist + at * 2, a) && !memcmp(mix + first * 2, gHist, b);
-    memcpy(gHist + at * 2, mix, a);
-    memcpy(gHist, mix + first * 2, b);
-    if (stale) {
-        ++gStale;
-        memset(mix, 0, a + b);
+    UInt32 at = (UInt32)((UInt64)sampleTime % kRingFrames);
+    for (UInt32 i = 0; i < frames;) {
+        UInt32 n = frames - i;
+        if (n > kStaleBlock) n = kStaleBlock;
+        if (n > kRingFrames - at) n = kRingFrames - at;
+        float *cur = mix + i * 2, *old = gHist + at * 2;
+        const size_t bytes = (size_t)n * 2 * sizeof(float);
+        bool silent = true;
+        for (UInt32 k = 0; k < n * 2 && silent; ++k) silent = cur[k] == 0;
+        const bool stale = !silent && n == kStaleBlock && !memcmp(cur, old, bytes);
+        memcpy(old, cur, bytes);
+        if (stale) {
+            memset(cur, 0, bytes);
+            gStale += n;
+        }
+        i += n;
+        at = (at + n) % kRingFrames;
     }
 }
 
