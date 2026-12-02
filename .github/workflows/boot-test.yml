@@ -192,4 +192,5 @@ jobs:
             vm/serial.log
             vm/qemu.log
             vm/qemu-debug.log
+            *.wav
           if-no-files-found: ignore
