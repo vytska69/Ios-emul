@@ -532,6 +532,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         gPrev[0] = gPrev[1] = 0;
         gPcmFrames = 0;
         gWritten = 0;
+        gStale = gCycles = 0;
     }
     UInt32 users = gIoUsers;
     pthread_mutex_unlock(&gLock);
@@ -546,7 +547,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     if (gIoUsers) --gIoUsers;
     UInt32 users = gIoUsers;
     pthread_mutex_unlock(&gLock);
-    LOG("StopIO client %u, %u users, %llu frames handed over", client, users, gWritten);
+    LOG("StopIO client %u, %u users, %llu frames handed over, %llu of %llu cycles stale", client, users, gWritten, gStale, gCycles);
     return 0;
 }
 
@@ -611,6 +612,31 @@ static void writeMix(const float *in, UInt32 frames) {
     if (frames) { gPrev[0] = in[(frames - 1) * 2]; gPrev[1] = in[(frames - 1) * 2 + 1]; }
 }
 
+// The HAL mixes into a ring of kRingFrames. When the emulated iPhone's clients are late, a cycle's
+// part of the ring still holds what was mixed there one ring ago and the sound jumped back ~0.37 s.
+// Keep what each ring position last held; a cycle that is exactly that again is stale and goes out
+// as silence. The ring is cleared after each cycle too, so a late cycle reads silence anyway.
+enum { kRingFrames = 16384 };   // the zero time stamp period, which the HAL sizes its ring by
+static float gHist[kRingFrames * 2];
+static UInt64 gStale, gCycles;
+
+static void dropStale(float *mix, UInt32 frames, Float64 sampleTime) {
+    if (frames == 0 || frames > kRingFrames || sampleTime < 0) return;
+    const UInt32 at = (UInt32)((UInt64)sampleTime % kRingFrames);
+    const UInt32 first = frames < kRingFrames - at ? frames : kRingFrames - at;
+    const size_t a = (size_t)first * 2 * sizeof(float), b = (size_t)(frames - first) * 2 * sizeof(float);
+    ++gCycles;
+    bool silent = true;
+    for (UInt32 i = 0; i < frames * 2 && silent; ++i) silent = mix[i] == 0;
+    bool stale = !silent && !memcmp(mix, gHist + at * 2, a) && !memcmp(mix + first * 2, gHist, b);
+    memcpy(gHist + at * 2, mix, a);
+    memcpy(gHist, mix + first * 2, b);
+    if (stale) {
+        ++gStale;
+        memset(mix, 0, a + b);
+    }
+}
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client,
                               UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)client; (void)info; (void)secondary;
@@ -618,9 +644,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     if (op == kAudioServerPlugInIOOperationReadInput && (stream == kInStream || stream == kTapStream)) {
         memset(main, 0, (size_t)frames * 2 * sizeof(float));   // nothing to sense: silence
     } else if (op == kAudioServerPlugInIOOperationWriteMix && stream == kStream) {
-        // The IO thread is the only user of gPcm and the resampler.
-        writeMix(main, frames);
+        // The IO thread is the only user of gPcm, the resampler and the history.
+        float *mix = main;
+        dropStale(mix, frames, info ? info->mOutputTime.mSampleTime : -1);
+        writeMix(mix, frames);
         flushPcm();
+        memset(mix, 0, (size_t)frames * 2 * sizeof(float));
     }
     return 0;
 }
