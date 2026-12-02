@@ -63,8 +63,9 @@ def main():
         while time.time() - start < a.seconds:
             t = time.time() - start
             cpus = query(sock, "info cpus")
-            halted = {int(m.group(1)): bool(m.group(2))
-                      for m in re.finditer(r"CPU #(\d+):.*?(\(halted\))?\s*$", cpus, re.M)}
+            # "* CPU #0: thread_id=… (halted)" or "CPU #1: … (halted) thread_id=…": anywhere on the line.
+            halted = {int(m.group(1)): "(halted)" in m.group(2)
+                      for m in re.finditer(r"CPU #(\d+):(.*)$", cpus, re.M)}
             regs = query(sock, "info registers -a")
             if not regs.strip():
                 break
